@@ -2,6 +2,8 @@
 #include "warp/BeatsEngine.h"
 #include "warp/RePitchEngine.h"
 #include "warp/SpectralEngine.h"
+#include "warp/TextureEngine.h"
+#include "warp/TonesEngine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -108,19 +110,66 @@ std::unique_ptr<IStretchEngine> createStretchEngine(WarpMode mode)
     {
         case WarpMode::Beats:
             return std::make_unique<BeatsEngine>();
+        case WarpMode::Tones:
+            return std::make_unique<TonesEngine>();
+        case WarpMode::Texture:
+            return std::make_unique<TextureEngine>();
         case WarpMode::RePitch:
             return std::make_unique<RePitchEngine>();
         case WarpMode::Complex:
             return std::make_unique<SpectralEngine>(false);
         case WarpMode::ComplexPro:
             return std::make_unique<SpectralEngine>(true);
-        // Remaining modes (Tones, Texture) are registered in Phase 5; Auto resolves via TransientAnalyzer.
-        case WarpMode::Tones:
-        case WarpMode::Texture:
         case WarpMode::Auto:
         default:
             return std::make_unique<SpectralEngine>(false);
     }
+}
+
+void applyWarpParameters(IStretchEngine& engine,
+                         const WarpParameters& params,
+                         double sourceTempoBpm) noexcept
+{
+    engine.setPitchSemitones(params.getTotalPitchSemitones());
+    engine.setFormant(params.formantsPercent, params.formantEnvelope);
+
+    switch (engine.getMode())
+    {
+        case WarpMode::Beats:
+        {
+            auto& beats = static_cast<BeatsEngine&>(engine);
+            beats.setBeatsParameters(params.beatsPreserve, params.beatsLoopMode, params.beatsEnvelope);
+            beats.setSourceTempoBpm(sourceTempoBpm);
+            break;
+        }
+        case WarpMode::Tones:
+        {
+            auto& tones = static_cast<TonesEngine&>(engine);
+            tones.setGrainSizeMs(params.tonesGrainSizeMs);
+            break;
+        }
+        case WarpMode::Texture:
+        {
+            auto& texture = static_cast<TextureEngine&>(engine);
+            texture.setTextureParameters(params.textureGrainSizeMs, params.textureFluctuation);
+            break;
+        }
+        case WarpMode::RePitch:
+        case WarpMode::Complex:
+        case WarpMode::ComplexPro:
+        case WarpMode::Auto:
+        default:
+            break;
+    }
+}
+
+std::unique_ptr<IStretchEngine> createStretchEngineForParams(const WarpParameters& params,
+                                                             double sourceTempoBpm)
+{
+    auto engine = createStretchEngine(params.getEffectiveMode());
+    if (engine)
+        applyWarpParameters(*engine, params, sourceTempoBpm);
+    return engine;
 }
 
 } // namespace sluga

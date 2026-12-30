@@ -3,6 +3,8 @@
 #include "warp/RePitchEngine.h"
 #include "warp/SpectralEngine.h"
 #include "warp/TempoMap.h"
+#include "warp/TextureEngine.h"
+#include "warp/TonesEngine.h"
 #include "warp/TransientAnalyzer.h"
 #include "warp/WarpMap.h"
 #include "warp/WarpTypes.h"
@@ -1429,6 +1431,505 @@ void runSpectralEngineTests()
     }
 }
 
+void runTonesAndTextureTests()
+{
+    constexpr double kSr = 48000.0;
+    auto maxAbsDiff = [](const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b) -> float
+    {
+        const int chs = std::min(a.getNumChannels(), b.getNumChannels());
+        const int n = std::min(a.getNumSamples(), b.getNumSamples());
+        float m = 0.0f;
+        for (int ch = 0; ch < chs; ++ch)
+            for (int i = 0; i < n; ++i)
+                m = std::max(m, std::abs(a.getSample(ch, i) - b.getSample(ch, i)));
+        return m;
+    };
+
+    // 1. Factory registration & Auto-mode parameter routing
+    {
+        auto tones = createStretchEngine(WarpMode::Tones);
+        auto texture = createStretchEngine(WarpMode::Texture);
+
+        // Verify Auto mode resolves solo tonal vocal -> TonesEngine, ambient pad -> TextureEngine
+        juce::AudioBuffer<float> soloTone(2, static_cast<int>(kSr * 2.0));
+        for (int i = 0; i < soloTone.getNumSamples(); ++i)
+        {
+            const double t = static_cast<double>(i) / kSr;
+            const float v = static_cast<float>(0.65 * std::sin(kTwoPi * 220.0 * t)
+                                             + 0.20 * std::sin(kTwoPi * 440.0 * t)
+                                             + 0.08 * std::sin(kTwoPi * 660.0 * t));
+            soloTone.setSample(0, i, v);
+            soloTone.setSample(1, i, v);
+        }
+        const auto vocalSummary = TransientAnalyzer::analyze(soloTone, kSr);
+        WarpParameters vocalParams;
+        vocalParams.mode = WarpMode::Auto;
+        vocalParams.resolvedAutoMode = vocalSummary.suggestedMode;
+        vocalParams.tonesGrainSizeMs = 45.0f;
+        auto autoVocalEng = createStretchEngineForParams(vocalParams);
+
+        juce::AudioBuffer<float> ambientNoise(2, static_cast<int>(kSr * 2.0));
+        uint32_t rng = 0x12345678u;
+        for (int i = 0; i < ambientNoise.getNumSamples(); ++i)
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const float n = (static_cast<float>(rng >> 8) / 8388608.0f - 1.0f) * 0.25f;
+            ambientNoise.setSample(0, i, n);
+            ambientNoise.setSample(1, i, n);
+        }
+        const auto ambSummary = TransientAnalyzer::analyze(ambientNoise, kSr);
+        WarpParameters ambParams;
+        ambParams.mode = WarpMode::Auto;
+        ambParams.resolvedAutoMode = ambSummary.suggestedMode;
+        ambParams.textureGrainSizeMs = 90.0f;
+        ambParams.textureFluctuation = 40.0f;
+        auto autoAmbEng = createStretchEngineForParams(ambParams);
+
+        check(tones && tones->getMode() == WarpMode::Tones
+                  && texture && texture->getMode() == WarpMode::Texture
+                  && autoVocalEng && autoVocalEng->getMode() == WarpMode::Tones
+                  && autoAmbEng && autoAmbEng->getMode() == WarpMode::Texture,
+              "IStretchEngine factory: registers Tones & Texture and routes Auto mode via TransientAnalyzer");
+    }
+
+    // 2. TonesEngine: YIN pitch tracker accuracy across bass, vocal, A4, high solo & unvoiced noise
+    {
+        const double testFreqs[] = { 82.41, 220.0, 440.0, 880.0 };
+        bool yinOk = true;
+        std::string yinDetail;
+        for (double f : testFreqs)
+        {
+            TonesEngine eng;
+            eng.setGrainSizeMs(30.0f);
+            auto src = makeSineBuffer(2, static_cast<int>(kSr * 0.6), kSr, f, 0.7f);
+            const auto res = renderOfflineStretch(eng, src, kSr, 1.25, 0.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            (void)res;
+            const double detected = eng.getLastDetectedPitchHz();
+            const double errCents = frequencyErrorCents(detected, f);
+            if (!eng.isLastFrameVoiced() || errCents > 15.0)
+            {
+                yinOk = false;
+                yinDetail += "f=" + std::to_string(f) + " det=" + std::to_string(detected) + " ";
+            }
+        }
+
+        // Unvoiced white noise should not be falsely locked as strongly voiced
+        TonesEngine noiseEng;
+        juce::AudioBuffer<float> white(2, static_cast<int>(kSr * 0.4));
+        uint32_t rng = 0xCAFEBABEu;
+        for (int i = 0; i < white.getNumSamples(); ++i)
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const float v = (static_cast<float>(rng >> 8) / 8388608.0f - 1.0f) * 0.4f;
+            white.setSample(0, i, v);
+            white.setSample(1, i, v);
+        }
+        (void)renderOfflineStretch(noiseEng, white, kSr, 1.25);
+        const bool unvoicedOk = !noiseEng.isLastFrameVoiced();
+
+        check(yinOk && unvoicedOk,
+              "TonesEngine (YIN): tracks bass/vocal/A4/solo (82-880 Hz) accurately & marks noise unvoiced",
+              yinDetail + (unvoicedOk ? "" : "noise_voiced "));
+    }
+
+    // 3. TonesEngine: Bit-identical bypass at 1.0x across 44.1-192 kHz (mono & stereo)
+    {
+        const double rates[] = { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 };
+        bool bypassOk = true;
+        for (double sr : rates)
+        {
+            for (int ch = 1; ch <= 2; ++ch)
+            {
+                auto src = makeSineBuffer(ch, 4096, sr, 440.0, 0.7f);
+                TonesEngine eng;
+                const auto res = renderOfflineStretch(eng, src, sr, 1.0, 0.0, 100.0f, 128.0f, StretchQualityMode::RealTime);
+                if (!res.bypassed || res.actualSamples != src.getNumSamples() || maxAbsDiff(src, res.buffer) != 0.0f)
+                    bypassOk = false;
+            }
+        }
+        check(bypassOk, "TonesEngine: unity ratio (1.0x, 0 st) is bit-identical bypass across 44.1-192 kHz");
+    }
+
+    // 4. TonesEngine: Offline duration within <= 1 sample across 0.25x-4.0x (RT & HQ)
+    {
+        const double ratios[] = { 0.25, 0.5, 0.8, 1.25, 2.0, 4.0 };
+        auto src = makeSineBuffer(2, 24000, kSr, 220.0, 0.6f);
+        bool durOk = true;
+        std::string detail;
+        for (auto q : { StretchQualityMode::RealTime, StretchQualityMode::HighQualityOffline })
+        {
+            for (double r : ratios)
+            {
+                TonesEngine eng;
+                const auto res = renderOfflineStretch(eng, src, kSr, r, 0.0, 100.0f, 128.0f, q);
+                const int64_t err = std::abs(res.actualSamples - res.expectedSamples);
+                if (err > 1 || !bufferAllFinite(res.buffer))
+                {
+                    durOk = false;
+                    detail += "r=" + std::to_string(r) + " err=" + std::to_string(err) + " ";
+                }
+            }
+        }
+        check(durOk, "TonesEngine: offline duration matches target ratio within <= 1 sample (0.25x-4.0x, RT & HQ)", detail);
+    }
+
+    // 5. TonesEngine: 440 Hz sinusoid remains within <= 1.0 cent across 0.5x-2.0x and Grain Size 15-80 ms
+    {
+        const double ratios[] = { 0.5, 0.8, 1.25, 2.0 };
+        const float grainSizes[] = { 15.0f, 30.0f, 80.0f };
+        auto src = makeSineBuffer(2, static_cast<int>(kSr * 1.2), kSr, 440.0, 0.7f);
+        bool pitchOk = true;
+        double worstCents = 0.0;
+        std::string detail;
+
+        for (float gs : grainSizes)
+        {
+            for (double r : ratios)
+            {
+                TonesEngine eng;
+                eng.setGrainSizeMs(gs);
+                const auto res = renderOfflineStretch(eng, src, kSr, r, 0.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+                const double freq = measureSineFrequencyHz(res.buffer.getReadPointer(0), res.buffer.getNumSamples(), kSr);
+                const double cents = frequencyErrorCents(freq, 440.0);
+                worstCents = std::max(worstCents, cents);
+                if (cents > 1.0)
+                {
+                    pitchOk = false;
+                    detail += "gs=" + std::to_string(static_cast<int>(gs)) + " r=" + std::to_string(r)
+                           + " cents=" + std::to_string(cents) + " ";
+                }
+            }
+        }
+        check(pitchOk, "TonesEngine: 440 Hz sinusoid stays within <= 1.0 cent across 0.5x-2.0x & Grain Size 15-80 ms",
+              detail + "worstCents=" + std::to_string(worstCents));
+    }
+
+    // 6. TonesEngine: Independent pitch shifts (-12, -3, +3, +12 st @ 1.25x) hit exact duration & pitch
+    {
+        const double shifts[] = { -12.0, -3.0, 3.0, 12.0 };
+        auto src = makeSineBuffer(2, static_cast<int>(kSr * 1.0), kSr, 440.0, 0.65f);
+        bool ok = true;
+        std::string detail;
+        for (double st : shifts)
+        {
+            TonesEngine eng;
+            const auto res = renderOfflineStretch(eng, src, kSr, 1.25, st, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            const double targetFreq = 440.0 * std::pow(2.0, st / 12.0);
+            const double estFreq = measureSineFrequencyHz(res.buffer.getReadPointer(0), res.buffer.getNumSamples(), kSr);
+            const double errCents = frequencyErrorCents(estFreq, targetFreq);
+            const int64_t durErr = std::abs(res.actualSamples - res.expectedSamples);
+            if (durErr > 1 || errCents > 2.5 || !bufferAllFinite(res.buffer))
+            {
+                ok = false;
+                detail += "st=" + std::to_string(st) + " durErr=" + std::to_string(durErr)
+                       + " errCents=" + std::to_string(errCents) + " ";
+            }
+        }
+        check(ok, "TonesEngine: independent pitch shifts (-12/-3/+3/+12 st @ 1.25x) hit target pitch & duration", detail);
+    }
+
+    // 7. TonesEngine: Mono L==R identity, Stereo separation (>60 dB), silence, tiny clip, seek & RT sweep
+    {
+        // Mono L == R identity
+        auto monoLR = makeSineBuffer(2, 24000, kSr, 330.0, 0.6f);
+        TonesEngine eng;
+        const auto monoRes = renderOfflineStretch(eng, monoLR, kSr, 1.35, 2.0);
+        float maxLR = 0.0f;
+        for (int i = 0; i < monoRes.buffer.getNumSamples(); ++i)
+            maxLR = std::max(maxLR, std::abs(monoRes.buffer.getSample(0, i) - monoRes.buffer.getSample(1, i)));
+
+        // Hard-panned stereo isolation (L only -> R remains silent)
+        juce::AudioBuffer<float> hardL(2, 24000);
+        hardL.clear();
+        for (int i = 0; i < hardL.getNumSamples(); ++i)
+            hardL.setSample(0, i, 0.7f * std::sin(static_cast<float>(kTwoPi * 330.0 * i / kSr)));
+        const auto panRes = renderOfflineStretch(eng, hardL, kSr, 1.4);
+        double rmsL = 0.0, rmsR = 0.0;
+        for (int i = 0; i < panRes.buffer.getNumSamples(); ++i)
+        {
+            const double l = panRes.buffer.getSample(0, i);
+            const double r = panRes.buffer.getSample(1, i);
+            rmsL += l * l;
+            rmsR += r * r;
+        }
+        const double isolationDb = 10.0 * std::log10((rmsL + 1e-18) / (rmsR + 1e-18));
+
+        // Silence -> exact digital zero
+        juce::AudioBuffer<float> silence(2, 8192);
+        silence.clear();
+        const auto silRes = renderOfflineStretch(eng, silence, kSr, 1.5);
+        float maxSil = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < silRes.buffer.getNumSamples(); ++i)
+                maxSil = std::max(maxSil, std::abs(silRes.buffer.getSample(ch, i)));
+
+        // Tiny 32-sample clip
+        auto tiny = makeSineBuffer(2, 32, kSr, 440.0, 0.5f);
+        const auto tinyRes = renderOfflineStretch(eng, tiny, kSr, 2.0);
+
+        // Seek repeatability + live RT sweep
+        auto sweepSrc = makeSineBuffer(2, 24000, kSr, 261.63, 0.55f);
+        eng.prepare(kSr, 256, 2, StretchQualityMode::RealTime);
+        eng.seek(0);
+        std::vector<float> outL(512), outR(512);
+        float* outPtrs[2] = { outL.data(), outR.data() };
+        bool sweepFinite = true;
+        int totalOut = 0;
+        int pos = 0;
+        for (int blk = 0; blk < 60 && pos + 256 <= sweepSrc.getNumSamples(); ++blk)
+        {
+            eng.setTimeRatio(0.65 + 0.85 * (static_cast<double>(blk) / 60.0));
+            eng.setGrainSizeMs(18.0f + 42.0f * (static_cast<float>(blk) / 60.0f));
+            const float* inPtrs[2] = { sweepSrc.getReadPointer(0) + pos, sweepSrc.getReadPointer(1) + pos };
+            int consumed = 0;
+            const int got = eng.process(inPtrs, 256, outPtrs, 512, &consumed);
+            pos += consumed;
+            totalOut += got;
+            for (int i = 0; i < got; ++i)
+                if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                    sweepFinite = false;
+        }
+
+        check(maxLR == 0.0f && isolationDb > 60.0 && maxSil == 0.0f
+                  && bufferAllFinite(tinyRes.buffer)
+                  && std::abs(tinyRes.actualSamples - tinyRes.expectedSamples) <= 1
+                  && sweepFinite && totalOut > 0,
+              "TonesEngine: mono L==R exact, >60 dB stereo isolation, silence, tiny clip & live RT sweep");
+    }
+
+    // 8. TextureEngine: Bit-identical bypass at 1.0x across 44.1-192 kHz (mono & stereo)
+    {
+        const double rates[] = { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 };
+        bool bypassOk = true;
+        for (double sr : rates)
+        {
+            for (int ch = 1; ch <= 2; ++ch)
+            {
+                auto src = makeSineBuffer(ch, 4096, sr, 440.0, 0.6f);
+                TextureEngine eng;
+                const auto res = renderOfflineStretch(eng, src, sr, 1.0, 0.0, 100.0f, 128.0f, StretchQualityMode::RealTime);
+                if (!res.bypassed || res.actualSamples != src.getNumSamples() || maxAbsDiff(src, res.buffer) != 0.0f)
+                    bypassOk = false;
+            }
+        }
+        check(bypassOk, "TextureEngine: unity ratio (1.0x, 0 st) is bit-identical bypass across 44.1-192 kHz");
+    }
+
+    // 9. TextureEngine: Offline duration within <= 1 sample across 0.25x-4.0x (RT & HQ)
+    {
+        const double ratios[] = { 0.25, 0.5, 0.8, 1.25, 2.0, 4.0 };
+        auto src = makeSineBuffer(2, 24000, kSr, 220.0, 0.5f);
+        bool durOk = true;
+        std::string detail;
+        for (auto q : { StretchQualityMode::RealTime, StretchQualityMode::HighQualityOffline })
+        {
+            for (double r : ratios)
+            {
+                TextureEngine eng;
+                const auto res = renderOfflineStretch(eng, src, kSr, r, 0.0, 100.0f, 128.0f, q);
+                const int64_t err = std::abs(res.actualSamples - res.expectedSamples);
+                if (err > 1 || !bufferAllFinite(res.buffer))
+                {
+                    durOk = false;
+                    detail += "r=" + std::to_string(r) + " err=" + std::to_string(err) + " ";
+                }
+            }
+        }
+        check(durOk, "TextureEngine: offline duration matches target ratio within <= 1 sample (0.25x-4.0x, RT & HQ)", detail);
+    }
+
+    // 10. TextureEngine: 440 Hz center frequency & decoupled pitch shifts (-12/-3/+3/+12 st @ 1.25x)
+    {
+        auto measurePeakFreqHz = [&](const juce::AudioBuffer<float>& buf) -> double
+        {
+            constexpr int kOrder = 13; // 8192-pt FFT (~5.86 Hz bin spacing + parabolic peak refinement)
+            constexpr int kN = 1 << kOrder;
+            juce::dsp::FFT fft(kOrder);
+            std::vector<float> fftBuf(static_cast<size_t>(2 * kN), 0.0f);
+            const int start = std::max(0, (buf.getNumSamples() - kN) / 2);
+            const int len = std::min(kN, buf.getNumSamples() - start);
+            for (int i = 0; i < len; ++i)
+            {
+                const float w = 0.5f * (1.0f - std::cos(static_cast<float>(kTwoPi * i / (len - 1))));
+                fftBuf[static_cast<size_t>(i)] = buf.getSample(0, start + i) * w;
+            }
+            fft.performFrequencyOnlyForwardTransform(fftBuf.data(), true);
+            int peakBin = 2;
+            float peakMag = -1.0f;
+            for (int b = 2; b < kN / 2 - 2; ++b)
+            {
+                if (fftBuf[static_cast<size_t>(b)] > peakMag)
+                {
+                    peakMag = fftBuf[static_cast<size_t>(b)];
+                    peakBin = b;
+                }
+            }
+            // Log-magnitude parabolic peak interpolation
+            const double y0 = std::log(static_cast<double>(fftBuf[static_cast<size_t>(peakBin - 1)]) + 1e-12);
+            const double y1 = std::log(static_cast<double>(fftBuf[static_cast<size_t>(peakBin)]) + 1e-12);
+            const double y2 = std::log(static_cast<double>(fftBuf[static_cast<size_t>(peakBin + 1)]) + 1e-12);
+            const double denom = 2.0 * (y0 - 2.0 * y1 + y2);
+            const double delta = (std::abs(denom) > 1e-12) ? std::clamp((y0 - y2) / denom, -0.5, 0.5) : 0.0;
+            return (static_cast<double>(peakBin) + delta) * kSr / static_cast<double>(kN);
+        };
+
+        auto src = makeSineBuffer(2, static_cast<int>(kSr * 1.0), kSr, 440.0, 0.65f);
+        bool ok = true;
+        std::string detail;
+        // Strict <= 1.0 cent check on 440 Hz sinusoid across 0.5x-2.0x (Fluctuation = 0 %)
+        for (double r : { 0.5, 0.8, 1.25, 2.0 })
+        {
+            TextureEngine eng;
+            eng.setTextureParameters(80.0f, 0.0f);
+            const auto res = renderOfflineStretch(eng, src, kSr, r, 0.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            const double estHz = measureSineFrequencyHz(res.buffer.getReadPointer(0), res.buffer.getNumSamples(), kSr);
+            const double errCents = frequencyErrorCents(estHz, 440.0);
+            if (errCents > 1.0 || std::abs(res.actualSamples - res.expectedSamples) > 1)
+            {
+                ok = false;
+                detail += "r=" + std::to_string(r) + " estHz=" + std::to_string(estHz)
+                       + " errCents=" + std::to_string(errCents) + " ";
+            }
+        }
+        // Decoupled pitch shifts (-12/-3/+3/+12 st @ 1.25x)
+        const double shifts[] = { -12.0, -3.0, 3.0, 12.0 };
+        for (double st : shifts)
+        {
+            TextureEngine eng;
+            eng.setTextureParameters(80.0f, 0.0f);
+            const auto res = renderOfflineStretch(eng, src, kSr, 1.25, st, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            const double targetFreq = 440.0 * std::pow(2.0, st / 12.0);
+            const double peakHz = measurePeakFreqHz(res.buffer);
+            const double errCents = frequencyErrorCents(peakHz, targetFreq);
+            if (errCents > 2.5 || std::abs(res.actualSamples - res.expectedSamples) > 1)
+            {
+                ok = false;
+                detail += "st=" + std::to_string(st) + " peakHz=" + std::to_string(peakHz)
+                       + " errCents=" + std::to_string(errCents) + " ";
+            }
+        }
+        check(ok, "TextureEngine: 440 Hz stays within <= 1.0 cent (0.5x-2.0x) & hits -12/-3/+3/+12 st shifts", detail);
+    }
+
+    // 11. TextureEngine: Grain Size & Fluctuation shape ambient texture while keeping RMS stable
+    {
+        // Build stereo ambient noise pad
+        juce::AudioBuffer<float> pad(2, static_cast<int>(kSr * 1.2));
+        uint32_t rng = 0x55AA33CCu;
+        float lp0 = 0.0f, lp1 = 0.0f;
+        for (int i = 0; i < pad.getNumSamples(); ++i)
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const float n0 = (static_cast<float>(rng >> 8) / 8388608.0f - 1.0f) * 0.5f;
+            rng = rng * 1664525u + 1013904223u;
+            const float n1 = (static_cast<float>(rng >> 8) / 8388608.0f - 1.0f) * 0.5f;
+            lp0 += 0.06f * (n0 - lp0);
+            lp1 += 0.06f * (n1 - lp1);
+            pad.setSample(0, i, lp0);
+            pad.setSample(1, i, lp1);
+        }
+
+        TextureEngine engRegular;
+        engRegular.setTextureParameters(50.0f, 0.0f);
+        const auto resRegular = renderOfflineStretch(engRegular, pad, kSr, 1.8);
+
+        TextureEngine engFluct;
+        engFluct.setTextureParameters(120.0f, 80.0f);
+        const auto resFluct = renderOfflineStretch(engFluct, pad, kSr, 1.8);
+
+        auto rmsOf = [](const juce::AudioBuffer<float>& b)
+        {
+            double s = 0.0;
+            const int n = b.getNumSamples();
+            for (int i = 0; i < n; ++i)
+                s += static_cast<double>(b.getSample(0, i)) * static_cast<double>(b.getSample(0, i));
+            return std::sqrt(s / std::max(1, n));
+        };
+        const double rmsSrc = rmsOf(pad);
+        const double rmsReg = rmsOf(resRegular.buffer);
+        const double rmsFlu = rmsOf(resFluct.buffer);
+        const float cloudDiff = maxAbsDiff(resRegular.buffer, resFluct.buffer);
+
+        check(cloudDiff > 0.01f
+                  && rmsReg > rmsSrc * 0.4 && rmsReg < rmsSrc * 2.0
+                  && rmsFlu > rmsSrc * 0.4 && rmsFlu < rmsSrc * 2.0,
+              "TextureEngine: Grain Size & Fluctuation modulate granular cloud while preserving steady ambient RMS",
+              "diff=" + std::to_string(cloudDiff) + " rmsSrc=" + std::to_string(rmsSrc)
+                  + " rmsReg=" + std::to_string(rmsReg) + " rmsFlu=" + std::to_string(rmsFlu));
+    }
+
+    // 12. TextureEngine: Mono L==R exact (even at Fluctuation=100%), >60 dB stereo isolation, seek repeatability & edges
+    {
+        auto monoLR = makeSineBuffer(2, 24000, kSr, 330.0, 0.6f);
+        TextureEngine eng;
+        eng.setTextureParameters(70.0f, 100.0f);
+        const auto passA = renderOfflineStretch(eng, monoLR, kSr, 1.6, 3.0);
+        const auto passB = renderOfflineStretch(eng, monoLR, kSr, 1.6, 3.0);
+
+        float maxLR = 0.0f;
+        for (int i = 0; i < passA.buffer.getNumSamples(); ++i)
+            maxLR = std::max(maxLR, std::abs(passA.buffer.getSample(0, i) - passA.buffer.getSample(1, i)));
+        const float repeatDiff = maxAbsDiff(passA.buffer, passB.buffer);
+
+        // Hard-panned stereo isolation
+        juce::AudioBuffer<float> hardL(2, 24000);
+        hardL.clear();
+        for (int i = 0; i < hardL.getNumSamples(); ++i)
+            hardL.setSample(0, i, 0.6f * std::sin(static_cast<float>(kTwoPi * 330.0 * i / kSr)));
+        const auto panRes = renderOfflineStretch(eng, hardL, kSr, 1.5);
+        double rmsL = 0.0, rmsR = 0.0;
+        for (int i = 0; i < panRes.buffer.getNumSamples(); ++i)
+        {
+            const double l = panRes.buffer.getSample(0, i);
+            const double r = panRes.buffer.getSample(1, i);
+            rmsL += l * l;
+            rmsR += r * r;
+        }
+        const double isolationDb = 10.0 * std::log10((rmsL + 1e-18) / (rmsR + 1e-18));
+
+        // Silence + tiny clip + live RT sweep
+        juce::AudioBuffer<float> silence(2, 8192);
+        silence.clear();
+        const auto silRes = renderOfflineStretch(eng, silence, kSr, 1.5);
+        float maxSil = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < silRes.buffer.getNumSamples(); ++i)
+                maxSil = std::max(maxSil, std::abs(silRes.buffer.getSample(ch, i)));
+
+        auto tiny = makeSineBuffer(2, 32, kSr, 440.0, 0.5f);
+        const auto tinyRes = renderOfflineStretch(eng, tiny, kSr, 2.0);
+
+        auto sweepSrc = makeSineBuffer(2, 24000, kSr, 220.0, 0.5f);
+        eng.prepare(kSr, 256, 2, StretchQualityMode::RealTime);
+        eng.seek(0);
+        std::vector<float> outL(512), outR(512);
+        float* outPtrs[2] = { outL.data(), outR.data() };
+        bool sweepFinite = true;
+        int totalOut = 0;
+        int pos = 0;
+        for (int blk = 0; blk < 60 && pos + 256 <= sweepSrc.getNumSamples(); ++blk)
+        {
+            eng.setTimeRatio(0.5 + 1.5 * (static_cast<double>(blk) / 60.0));
+            eng.setTextureParameters(25.0f + 120.0f * (static_cast<float>(blk) / 60.0f),
+                                     static_cast<float>(blk) * 1.5f);
+            const float* inPtrs[2] = { sweepSrc.getReadPointer(0) + pos, sweepSrc.getReadPointer(1) + pos };
+            int consumed = 0;
+            const int got = eng.process(inPtrs, 256, outPtrs, 512, &consumed);
+            pos += consumed;
+            totalOut += got;
+            for (int i = 0; i < got; ++i)
+                if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                    sweepFinite = false;
+        }
+
+        check(maxLR == 0.0f && repeatDiff == 0.0f && isolationDb > 60.0 && maxSil == 0.0f
+                  && bufferAllFinite(tinyRes.buffer)
+                  && std::abs(tinyRes.actualSamples - tinyRes.expectedSamples) <= 1
+                  && sweepFinite && totalOut > 0,
+              "TextureEngine: mono L==R exact (Fluct=100%), deterministic repeat, >60 dB stereo, silence, tiny & RT sweep");
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -1436,13 +1937,14 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3 & 4) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4 & 5) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
     runTransientAnalyzerTests();
     runBeatsEngineTests();
     runSpectralEngineTests();
+    runTonesAndTextureTests();
     std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }

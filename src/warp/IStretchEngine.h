@@ -94,7 +94,18 @@ OfflineStretchResult renderOfflineStretch(IStretchEngine& engine,
                                           StretchQualityMode quality = StretchQualityMode::HighQualityOffline,
                                           int chunkSize = 512);
 
-// Factory for creating stretch engines by WarpMode (expanded across Phases 2-5).
+// Factory for creating stretch engines by WarpMode (all 6 concrete modes registered: Beats, Tones,
+// Texture, RePitch, Complex, ComplexPro; WarpMode::Auto defaults to Complex when no analysis is given).
 std::unique_ptr<IStretchEngine> createStretchEngine(WarpMode mode);
+
+// Creates the concrete engine resolved by params.getEffectiveMode() (honoring Auto -> resolvedAutoMode)
+// and applies all scalar parameters (pitch, formants, beats, tones grain size, texture grain/fluctuation).
+std::unique_ptr<IStretchEngine> createStretchEngineForParams(const WarpParameters& params,
+                                                             double sourceTempoBpm = 120.0);
+
+// Applies all mode-specific scalar parameters from WarpParameters to an already-created engine (RT-safe).
+void applyWarpParameters(IStretchEngine& engine,
+                         const WarpParameters& params,
+                         double sourceTempoBpm = 120.0) noexcept;
 
 } // namespace sluga

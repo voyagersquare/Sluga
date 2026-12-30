@@ -101,6 +101,10 @@ add_library(SlugaCore STATIC
     src/warp/BeatsEngine.cpp
     src/warp/SpectralEngine.h
     src/warp/SpectralEngine.cpp
+    src/warp/TonesEngine.h
+    src/warp/TonesEngine.cpp
+    src/warp/TextureEngine.h
+    src/warp/TextureEngine.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h
