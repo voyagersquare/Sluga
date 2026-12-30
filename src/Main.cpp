@@ -114,9 +114,22 @@ public:
 
             content->selectTrack(0);
             content->setMainViewMode(sluga::MainViewMode::Session);
+            content->setBottomDockHeight(350);
             content->setBottomTab(sluga::BottomTab::ConsoleMixer);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_session_mixer.png"));
+
+            content->selectTrack(2);
+            content->setMainViewMode(sluga::MainViewMode::Arrangement);
+            content->setBottomDockHeight(410);
+            content->setBottomTab(sluga::BottomTab::ConsoleMixer);
+            content->forceUiRefresh();
+            saveComponentPng(*content, outDir.getChildFile("preview_console_mixer.png"));
+
+            content->setBottomDockHeight(225);
+            content->forceUiRefresh();
+            saveComponentPng(*content, outDir.getChildFile("preview_console_mixer_compact.png"));
+            content->setBottomDockHeight(310);
 
             content->selectTrack(0);
             content->setMainViewMode(sluga::MainViewMode::Arrangement);

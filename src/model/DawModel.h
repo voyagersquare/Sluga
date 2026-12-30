@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mixer/MixerTypes.h"
 #include "model/MusicTheory.h"
 #include "warp/WarpMap.h"
 #include "warp/WarpTypes.h"
@@ -93,10 +94,11 @@ enum class DeviceType
     StudioCompressor,
     StudioVerb,
     StereoDelay,
-    Vst3Plugin
+    Vst3Plugin,
+    LatencyDelay // Transparent fixed-latency insert utility (for PDC calibration & testing)
 };
 
-constexpr int kProjectFormatVersion = 3;
+constexpr int kProjectFormatVersion = 4;
 
 struct DeviceState
 {
@@ -115,12 +117,26 @@ struct DeviceState
     static DeviceState makeDefault(DeviceType type);
 };
 
+struct MainChannelState
+{
+    bool muted = false;
+    bool monoCheck = false;
+    bool preInsertsBypassed = false;
+    bool postInsertsBypassed = false;
+    std::vector<DeviceState> preFaderInserts;
+    std::vector<DeviceState> postFaderInserts;
+};
+
 enum class TrackType
 {
     Midi = 0,
     Audio,
     Drum,
-    Guitar
+    Guitar,
+    Bus,
+    Fx,
+    Vca,
+    Aux
 };
 
 struct StepPattern
@@ -142,19 +158,33 @@ struct Track
     juce::Colour colour { 0xff38bdf8 };
 
     juce::String inputBus = "In 1-2";
-    juce::String outputBus = "Master";
+    juce::String outputBus = "Main";
+    juce::String outputTargetId = kMainChannelId; // Unique channel ID of target Bus or kMainChannelId
 
-    float volumeDb = 0.0f;   // -60..+6 dB
-    float trimDb = 0.0f;     // Fender Studio Pro 8.2 Trim Automation offset (-18..+18 dB)
+    float volumeDb = 0.0f;   // kFaderMinDb (-inf) .. +10 dB
+    float trimDb = 0.0f;     // Trim gain offset (-18..+18 dB)
     float pan = 0.0f;        // -1..+1
-    float sendADb = -24.0f;  // Send A -> Studio Verb
-    float sendBDb = -60.0f;  // Send B -> Stereo Delay
+    float sendADb = -60.0f;  // Legacy v1-v3 send A (auto-migrated to sends[])
+    float sendBDb = -60.0f;  // Legacy v1-v3 send B (auto-migrated to sends[])
 
     bool muted = false;
     bool soloed = false;
+    bool soloSafe = false;       // Default true for FX channels
     bool armed = false;
     bool monitorInput = false;
+    bool phaseInvert = false;    // Polarity invert (Ø)
     bool showAutomation = false;
+
+    // Studio Console Mixer v4 properties
+    bool hiddenInMixer = false;
+    bool insertsBypassed = false;
+    bool busMonoMode = false;
+    BusMixFxType busMixFx = BusMixFxType::None;
+    float busMixFxDrive = 0.35f;
+    AutomationMode automationMode = AutomationMode::Off;
+    juce::String vcaChannelId;   // Assigned VCA channel unique ID (empty if none)
+    juce::String groupId;        // Assigned MixerGroup unique ID (empty if none)
+    std::vector<SendSlot> sends;
 
     // Warp track behavior on tempo changes & multi-track phase-locked drum grouping
     TrackTempoMode tempoMode = TrackTempoMode::Timestretch;
@@ -169,6 +199,35 @@ struct Track
 
     AutomationLane volumeAutomation;
     StepPattern stepPattern;
+
+    bool canRecordArm() const noexcept
+    {
+        return type == TrackType::Audio || type == TrackType::Midi
+            || type == TrackType::Drum || type == TrackType::Guitar || type == TrackType::Aux;
+    }
+
+    bool canProduceOwnAudio() const noexcept { return type != TrackType::Vca; }
+    bool isMixerChannelOnly() const noexcept
+    {
+        return type == TrackType::Bus || type == TrackType::Fx
+            || type == TrackType::Vca || type == TrackType::Aux;
+    }
+
+    uint32_t getFilterCategoryBit() const noexcept
+    {
+        switch (type)
+        {
+            case TrackType::Audio:
+            case TrackType::Guitar: return kFilterAudio;
+            case TrackType::Midi:
+            case TrackType::Drum:   return kFilterInstrument;
+            case TrackType::Bus:    return kFilterBus;
+            case TrackType::Fx:     return kFilterFx;
+            case TrackType::Vca:    return kFilterVca;
+            case TrackType::Aux:    return kFilterAux;
+        }
+        return kFilterAudio;
+    }
 
     static Track makeNew(TrackType type, int index);
 };
@@ -198,7 +257,7 @@ struct ChordEvent
 enum class MetronomeMode
 {
     Click = 0,
-    DrumGroove // Fender Studio Pro 8 signature Drum Metronome
+    DrumGroove
 };
 
 enum class LaunchQuantize
@@ -237,9 +296,15 @@ struct Project
 
     float masterVolumeDb = -1.0f;
     bool masterLimiterEnabled = true;
-    bool dimSoloEnabled = true; // Fender Studio Pro 8.2 Dim Solo (-12dB context instead of full mute)
+    bool dimSoloEnabled = true;
     float returnAVerbDb = -5.0f;
     float returnBDelayDb = -8.0f;
+
+    // Studio Console Mixer v4 state
+    MainChannelState mainChannel;
+    ListenBusState listenBus;
+    MixerSettings mixerSettings;
+    std::vector<MixerGroup> mixerGroups;
 
     std::array<juce::String, kNumSessionScenes> sceneNames {
         "1 Intro", "2 Groove", "3 Chorus", "4 Breakdown",
@@ -250,6 +315,12 @@ struct Project
     std::vector<Marker> markers;
     std::vector<ChordEvent> chordTrack;
     std::vector<Track> tracks;
+
+    Track* findTrackById(const juce::String& trackId) noexcept;
+    const Track* findTrackById(const juce::String& trackId) const noexcept;
+    int findTrackIndexById(const juce::String& trackId) const noexcept;
+    MixerGroup* findGroupById(const juce::String& groupId) noexcept;
+    const MixerGroup* findGroupById(const juce::String& groupId) const noexcept;
 
     static Project createDefaultDemoProject();
     static Project createEmptyProject();

@@ -68,15 +68,22 @@ public:
     // Programmatic view helpers
     void setMainViewMode(MainViewMode mode);
     void setBottomTab(BottomTab tab);
+    void setBottomDockHeight(int heightPx);
+    void setMixerDetached(bool detached);
+    bool isMixerDetached() const noexcept { return detachedMixerWindow != nullptr; }
     void selectTrack(int trackIndex);
     void forceUiRefresh();
 
     AudioEngine& getAudioEngine() { return audioEngine; }
     ArrangementView& getArrangementView() { return arrangementView; }
+    ConsoleMixerView& getConsoleMixerView() { return consoleMixerView; }
     WarpEditor& getWarpEditor() { return warpEditor; }
     FileMenuController& getFileMenuController() { return fileController; }
 
 private:
+    class DockResizeBar;
+    class DetachedMixerWindow;
+
     void showEditMenu();
     void showStudioMenu();
     void openAudioSettingsDialog();
@@ -99,6 +106,9 @@ private:
     ConsoleMixerView consoleMixerView;
     WarpEditor warpEditor;
 
+    std::unique_ptr<DockResizeBar> dockResizeBar;
+    std::unique_ptr<DetachedMixerWindow> detachedMixerWindow;
+
     juce::TextButton tabDevicesBtn { "1  Device Chain" };
     juce::TextButton tabPianoBtn   { "2  Piano Roll" };
     juce::TextButton tabStepsBtn   { "3  Pattern Sequencer" };
@@ -110,6 +120,7 @@ private:
     bool showInspector = true;
     bool showBrowser = true;
     bool showBottomDock = true;
+    int bottomDockHeightPx = 310;
     int selectedTrackIndex = 0;
 
     juce::String lastWindowTitle;

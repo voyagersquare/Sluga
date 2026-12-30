@@ -26,6 +26,8 @@ public:
                                                                    double sampleRate,
                                                                    int blockSize,
                                                                    juce::String* errorOut = nullptr);
+    std::shared_ptr<juce::AudioPluginInstance> findExistingInstance(const juce::String& deviceId) const;
+    int getInstanceLatencySamples(const juce::String& deviceId) const;
 
     juce::String getPluginStateBase64(const juce::String& deviceId) const;
     bool setPluginStateBase64(const juce::String& deviceId, const juce::String& base64State);

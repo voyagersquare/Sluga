@@ -229,6 +229,18 @@ void ClipWarpPlayer::readSourceInterpolated(const juce::AudioBuffer<float>& src,
         return;
     }
 
+    const double nearest = std::round(pos);
+    if (std::abs(pos - nearest) < 1.0e-6)
+    {
+        const int idx = static_cast<int>(nearest);
+        if (idx >= 0 && idx < srcLen)
+        {
+            outL = src.getSample(0, idx);
+            outR = (srcCh > 1) ? src.getSample(1, idx) : outL;
+            return;
+        }
+    }
+
     const int i1 = static_cast<int>(std::floor(pos));
     const float t = static_cast<float>(pos - static_cast<double>(i1));
     auto sampleAt = [&](int ch, int idx) noexcept -> float

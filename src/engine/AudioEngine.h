@@ -3,6 +3,7 @@
 #include "dsp/Effects.h"
 #include "dsp/Instruments.h"
 #include "engine/PluginHost.h"
+#include "mixer/MixerEngine.h"
 #include "model/DawModel.h"
 #include "warp/ClipWarpPlayer.h"
 #include "warp/StretchCache.h"
@@ -30,6 +31,8 @@ struct MeterSnapshot
     float rmsL = 0.0f;
     float rmsR = 0.0f;
     float compGrDb = 0.0f;
+    bool clipL = false;
+    bool clipR = false;
 };
 
 struct EngineTelemetry
@@ -40,11 +43,17 @@ struct EngineTelemetry
     double sampleRate = 48000.0;
     int bufferSize = 512;
     int warpLatencySamples = 0;
+    int mixerLatencySamples = 0;
     int hqCacheActiveCount = 0;
     int hqCachePendingJobs = 0;
     float cpuLoad = 0.0f;
     MeterSnapshot masterMeter;
+    MeterSnapshot listenBusMeter;
     float limiterGrDb = 0.0f;
+    float masterLufsMomentary = -70.0f;
+    float masterLufsShortTerm = -70.0f;
+    float masterLufsIntegrated = -70.0f;
+    bool anySoloActive = false;
     std::vector<MeterSnapshot> trackMeters;
     juce::String activeDeviceName;
 };
@@ -68,6 +77,8 @@ public:
 
     juce::AudioDeviceManager& getDeviceManager() { return deviceManager; }
     PluginHost& getPluginHost() { return pluginHost; }
+    MixerEngine& getMixerEngine() noexcept { return mixerEngine; }
+    const MixerEngine& getMixerEngine() const noexcept { return mixerEngine; }
 
     // Background HQ StretchCache management
     StretchCache& getStretchCache() noexcept { return stretchCache; }
@@ -82,16 +93,27 @@ public:
     // Thread-safe project access & mutations
     Project getProjectCopy() const;
     TempoMap getTempoMapCopy() const;
+    MixerExecutionPlan getMixerPlanCopy() const;
     void setProject(const Project& newProject, bool pushUndo = true, bool resetDirty = false);
     void mutateProject(const std::function<void(Project&)>& mutator, bool pushUndo = true);
+    void mutateMixerFast(const std::function<void(Project&)>& mutator,
+                         bool routingOrSoloChanged,
+                         bool pushUndo = false);
     void clearUndoHistory();
+
+    // Lock-free meter clip & LUFS reset
+    void resetChannelClip(int trackIndex) noexcept;
+    void resetMainClip() noexcept;
+    void resetAllClips() noexcept;
+    void resetLufsMeter() noexcept;
 
     // Fast lock-free RT warp parameter update during playback (no engine rebuild / no click)
     void updateClipWarpParametersRealtime(int trackIndex, bool isSession, int clipIndex,
                                           const WarpParameters& params, double sourceBpm);
 
-    // Reported algorithmic stretch engine latency (compensated by lookahead pre-roll in timeline playback)
+    // Reported algorithmic stretch engine & mixer PDC latency
     int getReportedWarpLatencySamples() const noexcept { return reportedWarpLatencyAtomic.load(std::memory_order_relaxed); }
+    int getReportedMixerLatencySamples() const noexcept { return reportedMixerLatencyAtomic.load(std::memory_order_relaxed); }
 
     bool isDirty() const { return projectRevisionAtomic.load(std::memory_order_relaxed) != savedRevisionAtomic.load(std::memory_order_relaxed); }
     void markProjectClean() { savedRevisionAtomic.store(projectRevisionAtomic.load(std::memory_order_relaxed), std::memory_order_relaxed); }
@@ -144,8 +166,12 @@ public:
     void renderBlock(const float* const* inputChannelData, int numInputChannels,
                      float* const* outputChannelData, int numOutputChannels,
                      int numSamples, bool offlineMode = false);
+    void renderBlockWithListen(const float* const* inputChannelData, int numInputChannels,
+                               float* const* outputChannelData, int numOutputChannels,
+                               juce::AudioBuffer<float>* listenOut,
+                               int numSamples, bool offlineMode = false);
 
-    // Real-time UI Telemetry & FFT Spectrum
+    // Lock-free real-time UI Telemetry & FFT Spectrum (60 fps safe without projectLock)
     EngineTelemetry getTelemetry() const;
     void copySpectrumMagnitudes(std::array<float, kFftSize / 2>& outMagnitudes) const;
 
@@ -169,11 +195,6 @@ private:
     {
         SlugaPolySynth polySynth;
         ImpactDrumRack drumRack;
-        FenderAmpSim fenderAmp;
-        ParametricEQ eq;
-        StudioCompressor compressor;
-        StudioVerb verb;
-        StereoDelay delay;
 
         // Preallocated real-time lock-free audio clip warp players (zero audio-thread allocations)
         std::array<ClipWarpPlayer, kMaxArrangementWarpPlayers> arrangementWarpPlayers;
@@ -187,7 +208,6 @@ private:
 
         double sessionPlayBeat = 0.0;
         std::array<bool, 128> activeNotes {};
-        float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
 
         void prepare(double sr, int blockSize, StretchQualityMode quality = StretchQualityMode::RealTime);
         void resetAllNotes();
@@ -202,8 +222,38 @@ private:
         bool isNoteOn = true;
     };
 
+    struct SourceRenderContext
+    {
+        AudioEngine* engine = nullptr;
+        const float* const* inputChannelData = nullptr;
+        int numInputChannels = 0;
+        bool playing = false;
+        bool offlineMode = false;
+        bool wrappedLoop = false;
+        double curBeat = 0.0;
+        double blockBeats = 0.0;
+        int scrubRem = 0;
+        int scrubAge = 0;
+        int scrubTotal = 2160;
+        double scrubBeat = 0.0;
+        std::atomic<int> maxReportedWarpLatency { 0 };
+        std::atomic<int> activeHqCacheCount { 0 };
+    };
+
+    struct MetronomeRenderContext
+    {
+        AudioEngine* engine = nullptr;
+        double curBeat = 0.0;
+        double blockBeats = 0.0;
+    };
+
+    static void renderTrackSourceCallback(void* ctx, int trackIndex,
+                                          juce::AudioBuffer<float>& workBuf, int numSamples) noexcept;
+    static void renderMetronomeCallback(void* ctx, juce::AudioBuffer<float>& mainBuf, int numSamples) noexcept;
+
     void ensureRuntimeCount(size_t count);
     void rebuildTempoMapFromProject();
+    void rebuildMixerPlanLocked();
     ClipWarpConfig makeClipWarpConfig(const Clip& clip,
                                       const Track& track,
                                       StretchQualityMode quality,
@@ -230,28 +280,21 @@ private:
     ProjectHistory history;
 
     std::vector<std::unique_ptr<TrackRuntime>> runtimes;
+    MixerEngine mixerEngine;
     std::shared_ptr<std::atomic<bool>> stretchCacheAlive { std::make_shared<std::atomic<bool>>(true) };
     StretchCache stretchCache;
-    StudioVerb returnAVerb;
-    StereoDelay returnBDelay;
-    MasterLimiter masterLimiter;
-
-    // Scratch buffers (preallocated in prepare)
-    juce::AudioBuffer<float> trackScratch;
-    juce::AudioBuffer<float> sendABuffer;
-    juce::AudioBuffer<float> sendBBuffer;
-    juce::AudioBuffer<float> masterScratch;
 
     // Live MIDI FIFO protected by tiny spinlock
     juce::SpinLock midiQueueLock;
     std::vector<LiveMidiEvent> pendingMidiEvents;
 
-    // Metronome synth state
+    // Metronome synth state (preallocated DeviceState for zero RT allocations)
     double metroPhase = 0.0;
     float metroEnv = 0.0f;
     float metroFreq = 1000.0f;
     int lastMetroStep = -1;
     ImpactDrumRack metroDrumRack;
+    DeviceState metroDrumDeviceState;
 
     // Live Audio Recording buffer (up to 5 minutes at 48kHz stereo, grown on demand on start)
     bool recordingActiveInternal = false;
@@ -269,10 +312,12 @@ private:
     std::atomic<int> scrubRemainingSamplesAtomic { 0 };
     std::atomic<int> scrubTotalSamplesAtomic { 2160 };
     std::atomic<int> reportedWarpLatencyAtomic { 0 };
+    std::atomic<int> reportedMixerLatencyAtomic { 0 };
+    std::atomic<int> hqCacheActiveCountAtomic { 0 };
+    std::atomic<bool> anySoloActiveAtomic { false };
     std::atomic<int> selectedTrackIndexAtomic { 0 };
     std::atomic<uint64_t> projectRevisionAtomic { 0 };
     std::atomic<uint64_t> savedRevisionAtomic { 0 };
-    std::atomic<float> masterPeakL { 0.0f }, masterPeakR { 0.0f }, masterRmsL { 0.0f }, masterRmsR { 0.0f };
     std::atomic<float> cpuLoadAtomic { 0.0f };
 
     // Audio-thread drift-free sample-counted transport anchor

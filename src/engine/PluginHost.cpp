@@ -184,6 +184,22 @@ std::shared_ptr<juce::AudioPluginInstance> PluginHost::getOrCreateInstance(const
     return shared;
 }
 
+std::shared_ptr<juce::AudioPluginInstance> PluginHost::findExistingInstance(const juce::String& deviceId) const
+{
+    const juce::ScopedLock sl(lock);
+    if (auto it = instances.find(deviceId); it != instances.end())
+        return it->second;
+    return nullptr;
+}
+
+int PluginHost::getInstanceLatencySamples(const juce::String& deviceId) const
+{
+    const juce::ScopedLock sl(lock);
+    if (auto it = instances.find(deviceId); it != instances.end() && it->second)
+        return std::max(0, it->second->getLatencySamples());
+    return 0;
+}
+
 void PluginHost::removeInstance(const juce::String& deviceId)
 {
     const juce::ScopedLock sl(lock);

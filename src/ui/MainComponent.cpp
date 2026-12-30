@@ -5,6 +5,101 @@
 namespace sluga
 {
 
+// =============================================================================
+// Draggable Horizontal Dock Splitter Bar (Resizes Docked Mixer / Bottom Panels)
+// =============================================================================
+class MainComponent::DockResizeBar : public juce::Component
+{
+public:
+    explicit DockResizeBar(MainComponent& ownerRef) : owner(ownerRef)
+    {
+        setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(dragging || hovered ? theme::accentCyan.withAlpha(0.55f) : theme::borderStrong);
+        const int cx = getWidth() / 2;
+        g.setColour(dragging || hovered ? theme::textPrimary : theme::textMuted);
+        g.fillRoundedRectangle(static_cast<float>(cx - 24), 1.0f, 48.0f, static_cast<float>(getHeight() - 2), 1.5f);
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override { hovered = true; repaint(); }
+    void mouseExit(const juce::MouseEvent&) override  { hovered = false; repaint(); }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        dragging = true;
+        startScreenY = e.getScreenY();
+        startHeight = owner.bottomDockHeightPx;
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (!dragging)
+            return;
+        const int dy = startScreenY - e.getScreenY();
+        owner.setBottomDockHeight(startHeight + dy);
+    }
+
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        if (!dragging)
+            return;
+        dragging = false;
+        const int h = owner.bottomDockHeightPx;
+        owner.audioEngine.mutateMixerFast([h](Project& p) { p.mixerSettings.dockedHeightPx = h; }, false, false);
+        repaint();
+    }
+
+private:
+    MainComponent& owner;
+    bool hovered = false;
+    bool dragging = false;
+    int startScreenY = 0;
+    int startHeight = 310;
+};
+
+// =============================================================================
+// Native Resizable Multi-Monitor Window for Detached Studio Console Mixer
+// =============================================================================
+class MainComponent::DetachedMixerWindow : public juce::DocumentWindow
+{
+public:
+    DetachedMixerWindow(ConsoleMixerView& mixerView, MainComponent& ownerRef)
+        : DocumentWindow("Sluga DAW - Console Mixer",
+                         theme::bgDarkest,
+                         DocumentWindow::allButtons),
+          owner(ownerRef)
+    {
+        setUsingNativeTitleBar(true);
+        setContentNonOwned(&mixerView, false);
+        setResizable(true, true);
+        setResizeLimits(640, 220, 4096, 2160);
+        centreWithSize(1180, 480);
+        addKeyListener(&owner);
+        setVisible(true);
+    }
+
+    ~DetachedMixerWindow() override
+    {
+        removeKeyListener(&owner);
+        clearContentComponent();
+    }
+
+    void closeButtonPressed() override
+    {
+        juce::MessageManager::callAsync([safeOwner = juce::Component::SafePointer<MainComponent>(&owner)]() {
+            if (safeOwner != nullptr)
+                safeOwner->setMixerDetached(false);
+        });
+    }
+
+private:
+    MainComponent& owner;
+};
+
 MainComponent::MainComponent(bool startAudioHardware)
     : fileController(
           audioEngine,
@@ -44,6 +139,9 @@ MainComponent::MainComponent(bool startAudioHardware)
     addChildComponent(stepSequencerView);
     addChildComponent(consoleMixerView);
     addChildComponent(warpEditor);
+
+    dockResizeBar = std::make_unique<DockResizeBar>(*this);
+    addAndMakeVisible(*dockResizeBar);
 
     auto initTabBtn = [this](juce::TextButton& b, BottomTab tab, const juce::Colour& col) {
         b.setColour(juce::TextButton::buttonOnColourId, col);
@@ -126,10 +224,29 @@ MainComponent::MainComponent(bool startAudioHardware)
     consoleMixerView.onTrackSelected = [this](int idx) { selectTrack(idx); };
     consoleMixerView.onProjectChanged = [this] { forceUiRefresh(); };
     consoleMixerView.onExportWavRequested = [this] { fileController.actionExportAudio(ExportScope::FullSong); };
+    consoleMixerView.onDetachRequested = [this](bool detach) { setMixerDetached(detach); };
+    consoleMixerView.onCloseRequested = [this]() {
+        if (isMixerDetached())
+            setMixerDetached(false);
+        else
+        {
+            showBottomDock = false;
+            transportBar.setPanelToggles(showInspector, showBrowser, showBottomDock);
+            resized();
+        }
+    };
+    consoleMixerView.onAudioIoSetupRequested = [this]() { openAudioSettingsDialog(); };
+    consoleMixerView.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
+    consoleMixerView.onOpenBuiltInDeviceRequested = [this](int trackIdx, int /*devIdx*/) {
+        selectTrack(trackIdx);
+        setBottomTab(BottomTab::DeviceChain);
+        setInfoText("Otvoren ugradjeni plugin u Device Chainu");
+    };
 
     warpEditor.onProjectChanged = [this] { forceUiRefresh(); };
     warpEditor.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
 
+    bottomDockHeightPx = std::clamp(audioEngine.getProjectCopy().mixerSettings.dockedHeightPx, 180, 560);
     setMainViewMode(MainViewMode::Arrangement);
     setBottomTab(BottomTab::DeviceChain);
     transportBar.setPanelToggles(showInspector, showBrowser, showBottomDock);
@@ -145,6 +262,7 @@ MainComponent::MainComponent(bool startAudioHardware)
 MainComponent::~MainComponent()
 {
     stopTimer();
+    setMixerDetached(false);
     removeKeyListener(this);
     setLookAndFeel(nullptr);
 }
@@ -202,8 +320,48 @@ void MainComponent::setMainViewMode(MainViewMode mode)
     repaint();
 }
 
+void MainComponent::setBottomDockHeight(int heightPx)
+{
+    const int maxAllowed = std::max(220, getHeight() - 220);
+    bottomDockHeightPx = std::clamp(heightPx, 175, std::min(620, maxAllowed));
+    resized();
+}
+
+void MainComponent::setMixerDetached(bool detached)
+{
+    if (detached == isMixerDetached())
+        return;
+
+    if (detached)
+    {
+        removeChildComponent(&consoleMixerView);
+        consoleMixerView.setVisible(true);
+        consoleMixerView.setDetachedState(true);
+        detachedMixerWindow = std::make_unique<DetachedMixerWindow>(consoleMixerView, *this);
+        if (activeBottomTab == BottomTab::ConsoleMixer)
+            setBottomTab(BottomTab::DeviceChain);
+        setInfoText("Mikser je odvojen u zaseban prozor (moze se prebaciti na drugi monitor)");
+    }
+    else
+    {
+        detachedMixerWindow.reset();
+        consoleMixerView.setDetachedState(false);
+        addChildComponent(consoleMixerView);
+        setBottomTab(BottomTab::ConsoleMixer);
+        setInfoText("Mikser je ponovo pripojen ispod aranzmana");
+    }
+    resized();
+}
+
 void MainComponent::setBottomTab(BottomTab tab)
 {
+    if (tab == BottomTab::ConsoleMixer && isMixerDetached())
+    {
+        if (detachedMixerWindow)
+            detachedMixerWindow->toFront(true);
+        return;
+    }
+
     activeBottomTab = tab;
     if (!showBottomDock)
     {
@@ -220,7 +378,8 @@ void MainComponent::setBottomTab(BottomTab tab)
     deviceChainView.setVisible(showBottomDock && tab == BottomTab::DeviceChain);
     pianoRollView.setVisible(showBottomDock && tab == BottomTab::PianoRoll);
     stepSequencerView.setVisible(showBottomDock && tab == BottomTab::StepSequencer);
-    consoleMixerView.setVisible(showBottomDock && tab == BottomTab::ConsoleMixer);
+    if (!isMixerDetached())
+        consoleMixerView.setVisible(showBottomDock && tab == BottomTab::ConsoleMixer);
     warpEditor.setVisible(showBottomDock && tab == BottomTab::WarpEditor);
     resized();
 }
@@ -279,7 +438,15 @@ void MainComponent::resized()
 
     if (showBottomDock)
     {
-        auto dockArea = area.removeFromBottom(262);
+        const int maxDock = std::max(175, area.getHeight() - 160);
+        const int clampedH = std::clamp(bottomDockHeightPx, 175, maxDock);
+        auto dockArea = area.removeFromBottom(clampedH);
+        if (dockResizeBar)
+        {
+            dockResizeBar->setVisible(true);
+            dockResizeBar->setBounds(dockArea.removeFromTop(5));
+        }
+
         bottomTabBarRect = dockArea.removeFromTop(28);
         auto tabs = bottomTabBarRect.reduced(8, 3);
         tabDevicesBtn.setVisible(true);
@@ -296,12 +463,15 @@ void MainComponent::resized()
         deviceChainView.setBounds(dockArea);
         pianoRollView.setBounds(dockArea);
         stepSequencerView.setBounds(dockArea);
-        consoleMixerView.setBounds(dockArea);
+        if (!isMixerDetached())
+            consoleMixerView.setBounds(dockArea);
         warpEditor.setBounds(dockArea);
     }
     else
     {
         bottomTabBarRect = {};
+        if (dockResizeBar)
+            dockResizeBar->setVisible(false);
         tabDevicesBtn.setVisible(false);
         tabPianoBtn.setVisible(false);
         tabStepsBtn.setVisible(false);
@@ -310,7 +480,8 @@ void MainComponent::resized()
         deviceChainView.setVisible(false);
         pianoRollView.setVisible(false);
         stepSequencerView.setVisible(false);
-        consoleMixerView.setVisible(false);
+        if (!isMixerDetached())
+            consoleMixerView.setVisible(false);
         warpEditor.setVisible(false);
     }
 
@@ -362,15 +533,19 @@ void MainComponent::paint(juce::Graphics& g)
     auto sr = statusBarRect.reduced(10, 0);
     const auto tel = audioEngine.getTelemetry();
     const auto proj = audioEngine.getProjectCopy();
+    juce::String pdcPart;
+    if (tel.mixerLatencySamples > 0)
+        pdcPart = "  |  PDC: " + juce::String(tel.mixerLatencySamples) + " smp";
+
     const juce::String rightStats =
         "Keys: A-K [Oct C" + juce::String(keyboardOctave) + "]  |  "
         + juce::String(static_cast<int>(tel.sampleRate)) + " Hz / " + juce::String(proj.bitDepth) + "-bit  |  "
-        + juce::String(tel.bufferSize) + " smp  |  "
+        + juce::String(tel.bufferSize) + " smp" + pdcPart + "  |  "
         + tel.activeDeviceName;
 
     g.setColour(theme::textMuted);
     g.setFont(juce::Font(juce::FontOptions(10.5f)));
-    g.drawText(rightStats, sr.removeFromRight(510), juce::Justification::centredRight, true);
+    g.drawText(rightStats, sr.removeFromRight(560), juce::Justification::centredRight, true);
 
     g.setColour(theme::accentAmber);
     g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
@@ -517,6 +692,13 @@ bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* origi
     // 1. All File Menu shortcuts first (Alt+F, Alt+F4, Ctrl+N/O/W/S/Shift+S/Alt+S/I/Shift+I/Shift+E/,)
     if (fileController.handleKeyPress(key, transportBar.getFileButton()))
         return true;
+
+    // 1b. Studio Console Mixer shortcuts (Ctrl+C, Ctrl+V, Ctrl+G, Ctrl+Shift+G, Alt+G)
+    if (isMixerDetached() || (showBottomDock && activeBottomTab == BottomTab::ConsoleMixer))
+    {
+        if (consoleMixerView.handleKeyPress(key))
+            return true;
+    }
 
     // 2. Transport, View & Undo/Redo shortcuts
     if (key == juce::KeyPress::spaceKey)

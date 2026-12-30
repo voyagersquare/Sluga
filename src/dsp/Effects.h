@@ -17,7 +17,7 @@ class FenderAmpSim
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state);
+    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass = false);
 
     static juce::StringArray getAmpModelNames();
     static juce::StringArray getCabModelNames();
@@ -43,7 +43,7 @@ class ParametricEQ
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state);
+    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass = false);
 
     static float computeMagnitudeDb(const DeviceState& state, double freqHz, double sampleRate);
 
@@ -59,7 +59,7 @@ class StudioCompressor
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state);
+    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass = false);
 
     float getGainReductionDb() const { return gainReductionDb.load(std::memory_order_relaxed); }
 
@@ -75,7 +75,7 @@ class StudioVerb
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state);
+    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass = false);
 
 private:
     double sampleRate = 48000.0;
@@ -89,7 +89,7 @@ class StereoDelay
 public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, double bpm);
+    void process(juce::AudioBuffer<float>& buffer, const DeviceState& state, double bpm, bool ignoreBypass = false);
 
     static juce::StringArray getDivisionNames();
 
@@ -116,6 +116,40 @@ private:
     double sampleRate = 48000.0;
     float envGain = 1.0f;
     std::atomic<float> gainReductionDb { 0.0f };
+};
+
+// Transparent Fixed-Latency Insert Utility (for PDC verification, hardware inserts & lookahead alignment)
+class LatencyDelayProcessor
+{
+public:
+    static constexpr int kMaxLatencySamples = 16384;
+
+    void prepare(double sampleRate, int maxBlockSize);
+    void reset() noexcept;
+    void process(juce::AudioBuffer<float>& buffer, int latencySamples) noexcept;
+
+private:
+    static constexpr int kRingSize = 32768; // Power of 2 > kMaxLatencySamples
+    static constexpr int kRingMask = kRingSize - 1;
+    std::vector<float> ringL;
+    std::vector<float> ringR;
+    int writeIdx = 0;
+};
+
+// Studio Bus Mix FX (Console Tube, Tape Warmth, Analog Bus transformer sheen)
+class BusMixFxProcessor
+{
+public:
+    void prepare(double sampleRate, int maxBlockSize);
+    void reset() noexcept;
+    void process(juce::AudioBuffer<float>& buffer, BusMixFxType type, float drive) noexcept;
+
+private:
+    double sampleRate = 48000.0;
+    float lpL = 0.0f;
+    float lpR = 0.0f;
+    float dcL = 0.0f;
+    float dcR = 0.0f;
 };
 
 } // namespace sluga

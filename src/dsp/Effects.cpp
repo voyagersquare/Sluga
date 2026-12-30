@@ -47,9 +47,9 @@ void FenderAmpSim::reset()
     lastBass = lastMid = lastTreble = lastPresence = -999.0f;
 }
 
-void FenderAmpSim::process(juce::AudioBuffer<float>& buffer, const DeviceState& state)
+void FenderAmpSim::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass)
 {
-    if (state.bypassed)
+    if (!ignoreBypass && state.bypassed)
         return;
 
     const int numSamples = buffer.getNumSamples();
@@ -192,9 +192,9 @@ void ParametricEQ::reset()
     for (auto& f : filtersR) f.reset();
 }
 
-void ParametricEQ::process(juce::AudioBuffer<float>& buffer, const DeviceState& state)
+void ParametricEQ::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass)
 {
-    if (state.bypassed)
+    if (!ignoreBypass && state.bypassed)
         return;
 
     const int numSamples = buffer.getNumSamples();
@@ -287,9 +287,9 @@ void StudioCompressor::reset()
     gainReductionDb.store(0.0f, std::memory_order_relaxed);
 }
 
-void StudioCompressor::process(juce::AudioBuffer<float>& buffer, const DeviceState& state)
+void StudioCompressor::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass)
 {
-    if (state.bypassed)
+    if (!ignoreBypass && state.bypassed)
     {
         gainReductionDb.store(0.0f, std::memory_order_relaxed);
         return;
@@ -370,9 +370,9 @@ void StudioVerb::reset()
     lowCutR.reset();
 }
 
-void StudioVerb::process(juce::AudioBuffer<float>& buffer, const DeviceState& state)
+void StudioVerb::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, bool ignoreBypass)
 {
-    if (state.bypassed || buffer.getNumSamples() <= 0)
+    if ((!ignoreBypass && state.bypassed) || buffer.getNumSamples() <= 0)
         return;
 
     const float size = std::clamp(state.getParam("size", 0.62f), 0.05f, 0.98f);
@@ -418,9 +418,9 @@ void StereoDelay::reset()
     lpL = lpR = 0.0f;
 }
 
-void StereoDelay::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, double bpm)
+void StereoDelay::process(juce::AudioBuffer<float>& buffer, const DeviceState& state, double bpm, bool ignoreBypass)
 {
-    if (state.bypassed || bufL.empty() || buffer.getNumSamples() <= 0)
+    if ((!ignoreBypass && state.bypassed) || bufL.empty() || buffer.getNumSamples() <= 0)
         return;
 
     static constexpr double kDivBeats[5] = { 0.25, 0.5, 0.75, 1.0, 2.0 };
@@ -520,6 +520,135 @@ void MasterLimiter::process(juce::AudioBuffer<float>& buffer, bool enabled)
     }
 
     gainReductionDb.store(std::max(0.0f, -linToDb(minGain)), std::memory_order_relaxed);
+}
+
+// =============================================================================
+// LatencyDelayProcessor (transparent fixed integer sample delay for PDC)
+// =============================================================================
+void LatencyDelayProcessor::prepare(double /*sr*/, int /*maxBlockSize*/)
+{
+    ringL.assign(static_cast<size_t>(kRingSize), 0.0f);
+    ringR.assign(static_cast<size_t>(kRingSize), 0.0f);
+    writeIdx = 0;
+}
+
+void LatencyDelayProcessor::reset() noexcept
+{
+    std::fill(ringL.begin(), ringL.end(), 0.0f);
+    std::fill(ringR.begin(), ringR.end(), 0.0f);
+    writeIdx = 0;
+}
+
+void LatencyDelayProcessor::process(juce::AudioBuffer<float>& buffer, int latencySamples) noexcept
+{
+    const int d = std::clamp(latencySamples, 0, kMaxLatencySamples);
+    if (d <= 0 || ringL.empty())
+        return;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (numSamples <= 0 || numCh <= 0)
+        return;
+
+    float* chL = buffer.getWritePointer(0);
+    float* chR = numCh > 1 ? buffer.getWritePointer(1) : nullptr;
+    float* rL = ringL.data();
+    float* rR = ringR.data();
+
+    for (int s = 0; s < numSamples; ++s)
+    {
+        const int rIdx = (writeIdx - d) & kRingMask;
+        const float inL = chL[s];
+        rL[writeIdx] = inL;
+        chL[s] = rL[rIdx];
+
+        if (chR != nullptr)
+        {
+            const float inR = chR[s];
+            rR[writeIdx] = inR;
+            chR[s] = rR[rIdx];
+        }
+        writeIdx = (writeIdx + 1) & kRingMask;
+    }
+}
+
+// =============================================================================
+// BusMixFxProcessor (Console Tube, Tape Warmth, Analog Bus)
+// =============================================================================
+void BusMixFxProcessor::prepare(double sr, int /*maxBlockSize*/)
+{
+    sampleRate = std::max(8000.0, sr);
+    reset();
+}
+
+void BusMixFxProcessor::reset() noexcept
+{
+    lpL = lpR = 0.0f;
+    dcL = dcR = 0.0f;
+}
+
+void BusMixFxProcessor::process(juce::AudioBuffer<float>& buffer, BusMixFxType type, float drive) noexcept
+{
+    if (type == BusMixFxType::None)
+        return;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (numSamples <= 0 || numCh <= 0)
+        return;
+
+    const float drv = std::clamp(drive, 0.0f, 1.0f);
+    if (drv <= 0.001f)
+        return;
+
+    float* chL = buffer.getWritePointer(0);
+    float* chR = numCh > 1 ? buffer.getWritePointer(1) : nullptr;
+
+    const float lpAlpha = (type == BusMixFxType::TapeWarmth)
+        ? std::clamp(1.0f - std::exp(-2.0f * 3.14159265f * (12500.0f - drv * 3500.0f) / static_cast<float>(sampleRate)), 0.05f, 0.99f)
+        : 0.95f;
+    const float dcAlpha = 1.0f - std::exp(-2.0f * 3.14159265f * 15.0f / static_cast<float>(sampleRate));
+
+    auto shapeSample = [&](float x, float& lp, float& dc) -> float {
+        float y = x;
+        switch (type)
+        {
+            case BusMixFxType::ConsoleTube:
+            {
+                const float g = 1.0f + drv * 1.4f;
+                const float asym = 0.04f * drv;
+                y = std::tanh(x * g + asym * x * x) / g;
+                dc += dcAlpha * (y - dc);
+                y -= dc;
+                break;
+            }
+            case BusMixFxType::TapeWarmth:
+            {
+                const float g = 1.0f + drv * 1.8f;
+                const float sat = std::tanh(x * g) / std::tanh(g);
+                lp += lpAlpha * (sat - lp);
+                y = sat * (1.0f - 0.35f * drv) + lp * (0.35f * drv);
+                break;
+            }
+            case BusMixFxType::AnalogBus:
+            {
+                const float g = 1.0f + drv * 0.9f;
+                const float sat = (x * g) / (1.0f + 0.35f * drv * std::abs(x * g));
+                y = sat / g;
+                break;
+            }
+            case BusMixFxType::None:
+                break;
+        }
+        return y;
+    };
+
+    for (int s = 0; s < numSamples; ++s)
+    {
+        chL[s] = shapeSample(chL[s], lpL, dcL);
+        if (chR != nullptr)
+            chR[s] = shapeSample(chR[s], lpR, dcR);
+    }
 }
 
 } // namespace sluga

@@ -354,6 +354,13 @@ DeviceState DeviceState::makeDefault(DeviceType type)
         case DeviceType::Vst3Plugin:
             dev.name = "VST3 Insert";
             break;
+
+        case DeviceType::LatencyDelay:
+            dev.name = "Latency Delay";
+            dev.params = {
+                { "latencySamples", 256.0f }
+            };
+            break;
     }
     return dev;
 }
@@ -416,9 +423,11 @@ Track Track::makeNew(TrackType type, int index)
     t.id = makeUniqueId("trk");
     t.type = type;
     t.colour = juce::Colour(kPalette[static_cast<size_t>(index) % 8]);
+    t.outputTargetId = kMainChannelId;
+    t.outputBus = "Main";
     t.volumeAutomation.parameterName = "Volume";
     t.volumeAutomation.enabled = false;
-    t.volumeAutomation.points = { { 0.0, 0.78f }, { 16.0, 0.78f } };
+    t.volumeAutomation.points = { { 0.0, 0.75f }, { 16.0, 0.75f } };
 
     switch (type)
     {
@@ -441,6 +450,42 @@ Track Track::makeNew(TrackType type, int index)
             t.devices.push_back(DeviceState::makeDefault(DeviceType::StudioCompressor));
             t.sendADb = -18.0f;
             break;
+        case TrackType::Bus:
+            t.id = makeUniqueId("bus");
+            t.name = "Bus " + juce::String(index + 1);
+            t.colour = juce::Colour(0xff3b82f6); // Studio Bus Blue
+            t.inputBus = "Bus Sum";
+            t.busMixFx = BusMixFxType::None;
+            t.devices.push_back(DeviceState::makeDefault(DeviceType::StudioCompressor));
+            break;
+        case TrackType::Fx:
+            t.id = makeUniqueId("fx");
+            t.name = "FX " + juce::String(index + 1);
+            t.colour = juce::Colour(0xff8b5cf6); // Studio FX Violet
+            t.inputBus = "Send In";
+            t.soloSafe = true; // FX channels default to Solo Safe
+            {
+                auto verb = DeviceState::makeDefault(DeviceType::StudioVerb);
+                verb.setParam("mix", 1.0f);
+                t.devices.push_back(std::move(verb));
+            }
+            break;
+        case TrackType::Vca:
+            t.id = makeUniqueId("vca");
+            t.name = "VCA " + juce::String(index + 1);
+            t.colour = juce::Colour(0xfff59e0b); // Studio VCA Amber
+            t.inputBus = "Control";
+            t.outputBus = "Control";
+            t.outputTargetId.clear();
+            break;
+        case TrackType::Aux:
+            t.id = makeUniqueId("aux");
+            t.name = "Aux " + juce::String(index + 1);
+            t.colour = juce::Colour(0xff06b6d4); // Studio Aux Cyan
+            t.inputBus = "Ext In 1-2";
+            t.monitorInput = true;
+            t.devices.push_back(DeviceState::makeDefault(DeviceType::ParametricEQ));
+            break;
         case TrackType::Midi:
         default:
             t.name = "Synth " + juce::String(index + 1);
@@ -451,6 +496,46 @@ Track Track::makeNew(TrackType type, int index)
     }
 
     return t;
+}
+
+Track* Project::findTrackById(const juce::String& trackId) noexcept
+{
+    for (auto& t : tracks)
+        if (t.id == trackId)
+            return &t;
+    return nullptr;
+}
+
+const Track* Project::findTrackById(const juce::String& trackId) const noexcept
+{
+    for (const auto& t : tracks)
+        if (t.id == trackId)
+            return &t;
+    return nullptr;
+}
+
+int Project::findTrackIndexById(const juce::String& trackId) const noexcept
+{
+    for (size_t i = 0; i < tracks.size(); ++i)
+        if (tracks[i].id == trackId)
+            return static_cast<int>(i);
+    return -1;
+}
+
+MixerGroup* Project::findGroupById(const juce::String& groupId) noexcept
+{
+    for (auto& g : mixerGroups)
+        if (g.id == groupId)
+            return &g;
+    return nullptr;
+}
+
+const MixerGroup* Project::findGroupById(const juce::String& groupId) const noexcept
+{
+    for (const auto& g : mixerGroups)
+        if (g.id == groupId)
+            return &g;
+    return nullptr;
 }
 
 Project Project::createEmptyProject()
@@ -861,11 +946,60 @@ Project Project::createDefaultDemoProject()
     percSess.lengthBeats = 8.0;
     percAudio.sessionClips[1] = percSess;
 
+    // -------------------------------------------------------------------------
+    // Console Mixer Channels: Music Bus + FX Verb + FX Delay
+    // -------------------------------------------------------------------------
+    Track musicBus = Track::makeNew(TrackType::Bus, 5);
+    musicBus.name = "Music Bus";
+    musicBus.colour = juce::Colour(0xff3b82f6);
+    musicBus.volumeDb = 0.0f;
+    musicBus.busMixFx = BusMixFxType::ConsoleTube;
+    musicBus.busMixFxDrive = 0.30f;
+
+    Track fxVerb = Track::makeNew(TrackType::Fx, 6);
+    fxVerb.name = "FX Verb";
+    fxVerb.colour = juce::Colour(0xff8b5cf6);
+    fxVerb.volumeDb = -5.0f;
+    fxVerb.soloSafe = true;
+
+    Track fxDelay = Track::makeNew(TrackType::Fx, 7);
+    fxDelay.name = "FX Delay";
+    fxDelay.colour = juce::Colour(0xff06b6d4);
+    fxDelay.volumeDb = -8.0f;
+    fxDelay.soloSafe = true;
+    fxDelay.devices.clear();
+    {
+        auto del = DeviceState::makeDefault(DeviceType::StereoDelay);
+        del.setParam("divL", 2.0f);
+        del.setParam("divR", 3.0f);
+        del.setParam("feedback", 0.42f);
+        del.setParam("mix", 1.0f);
+        fxDelay.devices.push_back(std::move(del));
+    }
+
+    // Route Guitar & Pad through Music Bus; attach sends to FX Verb & FX Delay
+    guitar.outputTargetId = musicBus.id;
+    guitar.outputBus = musicBus.name;
+    pad.outputTargetId = musicBus.id;
+    pad.outputBus = musicBus.name;
+
+    drums.sends.push_back({ makeUniqueId("snd"), fxVerb.id, -18.0f, false, false });
+    guitar.sends.push_back({ makeUniqueId("snd"), fxVerb.id, -12.0f, false, false });
+    guitar.sends.push_back({ makeUniqueId("snd"), fxDelay.id, -16.0f, false, false });
+    pad.sends.push_back({ makeUniqueId("snd"), fxVerb.id, -10.0f, false, false });
+    percAudio.sends.push_back({ makeUniqueId("snd"), fxVerb.id, -18.0f, false, false });
+
+    // Main pre-fader subtle mastering EQ (neutral 0 dB default)
+    p.mainChannel.preFaderInserts.push_back(DeviceState::makeDefault(DeviceType::ParametricEQ));
+
     p.tracks.push_back(std::move(drums));
     p.tracks.push_back(std::move(bass));
     p.tracks.push_back(std::move(guitar));
     p.tracks.push_back(std::move(pad));
     p.tracks.push_back(std::move(percAudio));
+    p.tracks.push_back(std::move(musicBus));
+    p.tracks.push_back(std::move(fxVerb));
+    p.tracks.push_back(std::move(fxDelay));
 
     return p;
 }

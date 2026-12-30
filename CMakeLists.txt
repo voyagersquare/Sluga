@@ -129,6 +129,11 @@ add_library(SlugaCore STATIC
     src/dsp/Instruments.cpp
     src/dsp/Effects.h
     src/dsp/Effects.cpp
+    src/mixer/MixerTypes.h
+    src/mixer/MixerRoutingGraph.h
+    src/mixer/MixerRoutingGraph.cpp
+    src/mixer/MixerEngine.h
+    src/mixer/MixerEngine.cpp
     src/engine/PluginHost.h
     src/engine/PluginHost.cpp
     src/engine/AudioEngine.h
@@ -244,8 +249,11 @@ if(SLUGA_BUILD_TESTS)
     target_sources(SlugaTests PRIVATE
         tests/SlugaTests.cpp
         tests/WarpTests.cpp
+        tests/MixerTests.cpp
         tests/WarpBenchAndSamples.h
         tests/WarpBenchAndSamples.cpp
+        src/ui/ConsoleMixerView.h
+        src/ui/ConsoleMixerView.cpp
     )
     target_link_libraries(SlugaTests PRIVATE
         SlugaCore
@@ -258,4 +266,5 @@ if(SLUGA_BUILD_TESTS)
     endif()
     add_test(NAME SlugaUnitTests COMMAND SlugaTests --core)
     add_test(NAME SlugaWarpUnitTests COMMAND SlugaTests --warp)
+    add_test(NAME SlugaMixerUnitTests COMMAND SlugaTests --mixer)
 endif()

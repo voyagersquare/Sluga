@@ -380,6 +380,10 @@ void InspectorPanel::paint(juce::Graphics& g)
             case TrackType::Guitar: typeLabel = "AMP / GTR"; break;
             case TrackType::Audio:  typeLabel = "AUDIO"; break;
             case TrackType::Midi:   typeLabel = "SYNTH"; break;
+            case TrackType::Bus:    typeLabel = "BUS"; break;
+            case TrackType::Fx:     typeLabel = "FX"; break;
+            case TrackType::Vca:    typeLabel = "VCA"; break;
+            case TrackType::Aux:    typeLabel = "AUX"; break;
         }
     }
 

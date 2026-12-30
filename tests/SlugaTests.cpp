@@ -83,6 +83,7 @@ bool createTestSineWav(const juce::File& file, double sampleRate, double seconds
 namespace sluga
 {
 int runWarpTests();
+int runMixerTests();
 }
 
 int main(int argc, char** argv)
@@ -91,6 +92,7 @@ int main(int argc, char** argv)
 
     bool runCore = true;
     bool runWarp = true;
+    bool runMixer = true;
     bool runBench = false;
     juce::String genSamplesDir;
     for (int i = 1; i < argc; ++i)
@@ -100,22 +102,32 @@ int main(int argc, char** argv)
         {
             runCore = false;
             runWarp = true;
+            runMixer = false;
         }
         else if (arg == "--core")
         {
             runCore = true;
             runWarp = false;
+            runMixer = false;
+        }
+        else if (arg == "--mixer")
+        {
+            runCore = false;
+            runWarp = false;
+            runMixer = true;
         }
         else if (arg == "--bench")
         {
             runCore = false;
             runWarp = false;
+            runMixer = false;
             runBench = true;
         }
         else if (arg == "--gen-samples" && i + 1 < argc)
         {
             runCore = false;
             runWarp = false;
+            runMixer = false;
             genSamplesDir = juce::String(argv[++i]);
         }
     }
@@ -132,8 +144,10 @@ int main(int argc, char** argv)
     if (genSamplesDir.isNotEmpty())
         return sluga::generateWarpEvalSamples(juce::File(genSamplesDir), false, true) ? 0 : 1;
 
-    if (!runCore && runWarp)
+    if (!runCore && runWarp && !runMixer)
         return sluga::runWarpTests();
+    if (!runCore && !runWarp && runMixer)
+        return sluga::runMixerTests();
 
     std::cout << "=== Running Sluga DAW Core, DSP & File Menu Unit Tests ===\n";
 
@@ -623,5 +637,7 @@ int main(int argc, char** argv)
     int rc = (gFailures == 0) ? 0 : 1;
     if (runWarp)
         rc |= sluga::runWarpTests();
+    if (runMixer)
+        rc |= sluga::runMixerTests();
     return rc;
 }

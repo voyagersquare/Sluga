@@ -67,6 +67,7 @@ public:
             case DeviceType::StudioCompressor: return 244;
             case DeviceType::StudioVerb:       return 204;
             case DeviceType::StereoDelay:      return 236;
+            case DeviceType::LatencyDelay:     return 184;
             case DeviceType::Vst3Plugin:       return 206;
         }
         return 220;
@@ -200,6 +201,7 @@ private:
             case DeviceType::StudioCompressor: return theme::accentGreen;
             case DeviceType::StudioVerb:       return juce::Colour(0xff60a5fa);
             case DeviceType::StereoDelay:      return juce::Colour(0xff2dd4bf);
+            case DeviceType::LatencyDelay:     return theme::accentCyan;
             case DeviceType::Vst3Plugin:       return juce::Colour(0xfff472b6);
         }
         return theme::accentCyan;
@@ -415,6 +417,10 @@ private:
                 addKnob("mix", "Mix", 0.0, 1.0, 0.01);
                 break;
             }
+
+            case DeviceType::LatencyDelay:
+                addKnob("latencySamples", "PDC Smp", 0.0, 4096.0, 1.0);
+                break;
 
             case DeviceType::Vst3Plugin:
             {

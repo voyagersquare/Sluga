@@ -10,13 +10,6 @@ namespace sluga
 
 namespace
 {
-inline float dbToGain(float db)
-{
-    if (db <= -59.5f)
-        return 0.0f;
-    return std::pow(10.0f, db / 20.0f);
-}
-
 inline double wrapBeat(double beat, double loopLen)
 {
     if (loopLen <= 1e-6)
@@ -40,11 +33,6 @@ void AudioEngine::TrackRuntime::prepare(double sr, int blockSize, StretchQuality
 {
     polySynth.prepare(sr, blockSize);
     drumRack.prepare(sr, blockSize);
-    fenderAmp.prepare(sr, blockSize);
-    eq.prepare(sr, blockSize);
-    compressor.prepare(sr, blockSize);
-    verb.prepare(sr, blockSize);
-    delay.prepare(sr, blockSize);
 
     for (auto& player : arrangementWarpPlayers)
         player.prepare(sr, blockSize, quality);
@@ -81,6 +69,7 @@ AudioEngine::AudioEngine(bool enableStretchCache)
 {
     stretchCache.setEnabled(enableStretchCache);
     formatManager.registerBasicFormats();
+    metroDrumDeviceState = DeviceState::makeDefault(DeviceType::DrumRack);
     project = Project::createDefaultDemoProject();
     prepareOffline(48000.0, 512, StretchQualityMode::RealTime);
 }
@@ -205,16 +194,9 @@ void AudioEngine::prepareOffline(double sampleRate, int blockSize, StretchQualit
     scrubTotalSamplesAtomic.store(std::max(256, static_cast<int>(std::llround(currentSampleRate * 0.045))),
                                   std::memory_order_relaxed);
 
-    trackScratch.setSize(2, currentBlockSize);
-    sendABuffer.setSize(2, currentBlockSize);
-    sendBBuffer.setSize(2, currentBlockSize);
-    masterScratch.setSize(2, currentBlockSize);
-
-    returnAVerb.prepare(currentSampleRate, currentBlockSize);
-    returnBDelay.prepare(currentSampleRate, currentBlockSize);
-    masterLimiter.prepare(currentSampleRate, currentBlockSize);
     metroDrumRack.prepare(currentSampleRate, currentBlockSize);
     pluginHost.prepareAllInstances(currentSampleRate, currentBlockSize);
+    mixerEngine.prepare(currentSampleRate, std::max(currentBlockSize, 2048));
 
     ensureRuntimeCount(project.tracks.size());
     for (auto& rt : runtimes)
@@ -222,6 +204,7 @@ void AudioEngine::prepareOffline(double sampleRate, int blockSize, StretchQualit
 
     rebuildTempoMapFromProject();
     syncWarpPlayersFromProject(currentWarpQuality);
+    rebuildMixerPlanLocked();
 }
 
 void AudioEngine::ensureRuntimeCount(size_t count)
@@ -232,6 +215,14 @@ void AudioEngine::ensureRuntimeCount(size_t count)
         rt->prepare(currentSampleRate, currentBlockSize, currentWarpQuality);
         runtimes.push_back(std::move(rt));
     }
+    mixerEngine.ensureChannelCapacity(count);
+}
+
+void AudioEngine::rebuildMixerPlanLocked()
+{
+    mixerEngine.rebuildPlan(project, pluginHost);
+    anySoloActiveAtomic.store(mixerEngine.getPlan().anySoloActive, std::memory_order_relaxed);
+    reportedMixerLatencyAtomic.store(mixerEngine.getPlan().mainArrivalLatencySamples, std::memory_order_relaxed);
 }
 
 void AudioEngine::rebuildTempoMapFromProject()
@@ -470,6 +461,12 @@ TempoMap AudioEngine::getTempoMapCopy() const
     return activeTempoMap;
 }
 
+MixerExecutionPlan AudioEngine::getMixerPlanCopy() const
+{
+    const juce::ScopedLock sl(projectLock);
+    return mixerEngine.getPlan();
+}
+
 void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool resetDirty)
 {
     const juce::ScopedLock sl(projectLock);
@@ -483,6 +480,7 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool rese
         rt->resetAllNotes();
         rt->resetWarpPlayers();
     }
+    mixerEngine.resetAllDsp();
 
     const juce::File baseDir = project.projectDirectory.isNotEmpty()
         ? juce::File(project.projectDirectory)
@@ -529,6 +527,7 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool rese
 
     rebuildTempoMapFromProject();
     syncWarpPlayersFromProject(currentWarpQuality);
+    rebuildMixerPlanLocked();
 
     const uint64_t nextRev = projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed) + 1;
     if (resetDirty)
@@ -546,7 +545,45 @@ void AudioEngine::mutateProject(const std::function<void(Project&)>& mutator, bo
         selectedTrackIndexAtomic.store(std::max(0, static_cast<int>(project.tracks.size()) - 1));
     rebuildTempoMapFromProject();
     syncWarpPlayersFromProject(currentWarpQuality);
+    rebuildMixerPlanLocked();
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioEngine::mutateMixerFast(const std::function<void(Project&)>& mutator,
+                                  bool routingOrSoloChanged,
+                                  bool pushUndo)
+{
+    const juce::ScopedLock sl(projectLock);
+    if (pushUndo)
+        history.pushSnapshot(ProjectSerializer::toJson(project));
+    mutator(project);
+    if (routingOrSoloChanged || project.tracks.size() != mixerEngine.getPlan().channels.size())
+    {
+        ensureRuntimeCount(project.tracks.size());
+        rebuildMixerPlanLocked();
+    }
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioEngine::resetChannelClip(int trackIndex) noexcept
+{
+    if (trackIndex >= 0)
+        mixerEngine.resetChannelClip(static_cast<size_t>(trackIndex));
+}
+
+void AudioEngine::resetMainClip() noexcept
+{
+    mixerEngine.resetMainClip();
+}
+
+void AudioEngine::resetAllClips() noexcept
+{
+    mixerEngine.resetAllClips();
+}
+
+void AudioEngine::resetLufsMeter() noexcept
+{
+    mixerEngine.resetLufsMeter();
 }
 
 void AudioEngine::updateClipWarpParametersRealtime(int trackIndex, bool isSession, int clipIndex,
@@ -625,9 +662,8 @@ void AudioEngine::clearUndoHistory()
 
 void AudioEngine::captureAllPluginStates(Project& targetProject)
 {
-    for (auto& track : targetProject.tracks)
-    {
-        for (auto& dev : track.devices)
+    auto captureList = [this](std::vector<DeviceState>& devices) {
+        for (auto& dev : devices)
         {
             if (dev.type == DeviceType::Vst3Plugin)
             {
@@ -636,14 +672,18 @@ void AudioEngine::captureAllPluginStates(Project& targetProject)
                     dev.vst3StateBase64 = state;
             }
         }
-    }
+    };
+
+    for (auto& track : targetProject.tracks)
+        captureList(track.devices);
+    captureList(targetProject.mainChannel.preFaderInserts);
+    captureList(targetProject.mainChannel.postFaderInserts);
 }
 
 void AudioEngine::restoreAllPluginStates(const Project& sourceProject)
 {
-    for (const auto& track : sourceProject.tracks)
-    {
-        for (const auto& dev : track.devices)
+    auto restoreList = [this](const std::vector<DeviceState>& devices) {
+        for (const auto& dev : devices)
         {
             if (dev.type == DeviceType::Vst3Plugin && dev.pluginIdentifier.isNotEmpty())
             {
@@ -652,7 +692,15 @@ void AudioEngine::restoreAllPluginStates(const Project& sourceProject)
                     pluginHost.setPluginStateBase64(dev.id, dev.vst3StateBase64);
             }
         }
-    }
+    };
+
+    for (const auto& track : sourceProject.tracks)
+        restoreList(track.devices);
+    restoreList(sourceProject.mainChannel.preFaderInserts);
+    restoreList(sourceProject.mainChannel.postFaderInserts);
+
+    const juce::ScopedLock sl(projectLock);
+    rebuildMixerPlanLocked();
 }
 
 void AudioEngine::applyProjectSampleRate(double requestedSampleRate)
@@ -686,6 +734,7 @@ bool AudioEngine::undo()
     ensureRuntimeCount(project.tracks.size());
     rebuildTempoMapFromProject();
     syncWarpPlayersFromProject(currentWarpQuality);
+    rebuildMixerPlanLocked();
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -703,6 +752,7 @@ bool AudioEngine::redo()
     ensureRuntimeCount(project.tracks.size());
     rebuildTempoMapFromProject();
     syncWarpPlayersFromProject(currentWarpQuality);
+    rebuildMixerPlanLocked();
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1196,7 +1246,7 @@ bool AudioEngine::exportMasterWav(const juce::File& destFile, double startBeat, 
 // Metronome (Classic Click + Fender Studio Pro 8 Drum Groove Metronome)
 // =============================================================================
 void AudioEngine::renderMetronome(juce::AudioBuffer<float>& masterBuf, double blockStartBeat,
-                                  double blockEndBeat, const Project& p, int numSamples)
+                                  double /*blockEndBeat*/, const Project& p, int numSamples)
 {
     if (!p.metronomeEnabled)
         return;
@@ -1220,9 +1270,8 @@ void AudioEngine::renderMetronome(juce::AudioBuffer<float>& masterBuf, double bl
             else if (stepInBar == 2 || stepInBar == 6)
                 metroDrumRack.noteOn(38, 0.65f * gain); // Backbeat Snare
         }
-        DeviceState ds = DeviceState::makeDefault(DeviceType::DrumRack);
-        ds.setParam("gain", 0.55f * gain);
-        metroDrumRack.process(masterBuf, ds);
+        metroDrumDeviceState.setParam("gain", 0.55f * gain);
+        metroDrumRack.process(masterBuf, metroDrumDeviceState);
         return;
     }
 
@@ -1254,11 +1303,185 @@ void AudioEngine::renderMetronome(juce::AudioBuffer<float>& masterBuf, double bl
 }
 
 // =============================================================================
-// Core Stereo Audio Engine Render Block
+// Per-Channel Source Renderer Callback (Thread-Safe across Parallel DAG Levels!)
+// =============================================================================
+void AudioEngine::renderTrackSourceCallback(void* userCtx, int trackIndex,
+                                            juce::AudioBuffer<float>& workBuf, int numSamples) noexcept
+{
+    auto* c = static_cast<SourceRenderContext*>(userCtx);
+    auto* eng = c->engine;
+    const size_t ti = static_cast<size_t>(trackIndex);
+    if (ti >= eng->project.tracks.size() || ti >= eng->runtimes.size())
+        return;
+
+    const auto& track = eng->project.tracks[ti];
+    auto& rt = *eng->runtimes[ti];
+
+    // 1. Live audio input monitoring for armed Audio/Guitar tracks AND Aux external input channels
+    const bool acceptLiveInput =
+        (track.type == TrackType::Aux)
+        || ((track.monitorInput || (track.armed && eng->recordingAtomic.load(std::memory_order_relaxed)))
+            && (track.type == TrackType::Audio || track.type == TrackType::Guitar));
+
+    if (acceptLiveInput
+        && c->inputChannelData != nullptr
+        && c->numInputChannels > 0
+        && c->inputChannelData[0] != nullptr)
+    {
+        workBuf.addFrom(0, 0, c->inputChannelData[0], numSamples);
+        const float* inR = (c->numInputChannels > 1 && c->inputChannelData[1] != nullptr)
+            ? c->inputChannelData[1]
+            : c->inputChannelData[0];
+        workBuf.addFrom(1, 0, inR, numSamples);
+    }
+
+    int localMaxWarpLat = 0;
+    int localHqCount = 0;
+
+    // 2. Schedule MIDI & Warped Audio Clips (Session Clip overrides Arrangement per track)
+    if (c->playing && track.type != TrackType::Bus && track.type != TrackType::Fx && track.type != TrackType::Vca)
+    {
+        auto triggerMidiClip = [&](const Clip& clip, double localStart, double localEnd, bool looped, double loopLen) {
+            if (clip.muted || clip.type != ClipType::Midi)
+                return;
+
+            const double effectiveLoop = (looped && loopLen > 0.05) ? loopLen : std::max(0.25, clip.lengthBeats);
+            const double a = wrapBeat(localStart, effectiveLoop);
+            const double span = std::max(0.0, localEnd - localStart);
+            const double b = a + span;
+
+            for (const auto& note : clip.notes)
+            {
+                const double noteStart = wrapBeat(note.startBeat, effectiveLoop);
+                const double noteEnd = wrapBeat(note.startBeat + note.lengthBeats, effectiveLoop);
+
+                auto hitWindow = [&](double t) -> bool {
+                    return beatInRange(t, a, b) || (b > effectiveLoop && beatInRange(t + effectiveLoop, a, b));
+                };
+
+                if (hitWindow(noteStart))
+                {
+                    rt.polySynth.noteOn(note.pitch, note.velocity);
+                    rt.drumRack.noteOn(note.pitch, note.velocity);
+                    rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = true;
+                }
+                if (hitWindow(noteEnd) && rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))])
+                {
+                    rt.polySynth.noteOff(note.pitch);
+                    rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = false;
+                }
+            }
+        };
+
+        if (track.activeSessionSlot >= 0 && track.activeSessionSlot < kNumSessionScenes
+            && track.sessionClips[static_cast<size_t>(track.activeSessionSlot)].has_value())
+        {
+            const auto& clip = *track.sessionClips[static_cast<size_t>(track.activeSessionSlot)];
+            const double sStart = rt.sessionPlayBeat;
+            const double sEnd = sStart + c->blockBeats;
+            if (clip.type == ClipType::Midi)
+            {
+                triggerMidiClip(clip, sStart, sEnd, true, std::max(0.5, clip.loopLengthBeats));
+            }
+            else if (clip.type == ClipType::Audio && clip.audio.isValid())
+            {
+                rt.sessionWarpPlayer.renderBlock(workBuf.getWritePointer(0),
+                                                 workBuf.getWritePointer(1),
+                                                 numSamples,
+                                                 sStart,
+                                                 eng->activeTempoMap,
+                                                 false);
+                localMaxWarpLat = std::max(localMaxWarpLat, rt.sessionWarpPlayer.getReportedEngineLatencySamples());
+                if (rt.sessionWarpPlayer.isUsingHqCache())
+                    ++localHqCount;
+            }
+            rt.sessionPlayBeat = wrapBeat(sEnd, std::max(0.5, clip.loopLengthBeats));
+        }
+        else
+        {
+            if (c->wrappedLoop)
+                rt.resetAllNotes();
+
+            for (const auto& clip : track.arrangementClips)
+            {
+                if (clip.type != ClipType::Midi)
+                    continue;
+                const double clipEnd = clip.startBeat + clip.lengthBeats;
+                if (c->curBeat + c->blockBeats <= clip.startBeat || c->curBeat >= clipEnd)
+                    continue;
+
+                const double localStart = std::max(0.0, c->curBeat - clip.startBeat);
+                const double localEnd = std::min(clip.lengthBeats, (c->curBeat + c->blockBeats) - clip.startBeat);
+                triggerMidiClip(clip, localStart, localEnd, clip.looping, clip.loopLengthBeats);
+            }
+
+            float* dstL = workBuf.getWritePointer(0);
+            float* dstR = workBuf.getWritePointer(1);
+            for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
+            {
+                auto& player = rt.arrangementWarpPlayers[static_cast<size_t>(pi)];
+                if (player.renderBlock(dstL, dstR, numSamples, c->curBeat, eng->activeTempoMap, c->wrappedLoop))
+                    localMaxWarpLat = std::max(localMaxWarpLat, player.getReportedEngineLatencySamples());
+                if (player.isUsingHqCache())
+                    ++localHqCount;
+            }
+        }
+    }
+    else if (c->scrubRem > 0 && !c->offlineMode)
+    {
+        float* dstL = workBuf.getWritePointer(0);
+        float* dstR = workBuf.getWritePointer(1);
+        for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
+        {
+            rt.arrangementWarpPlayers[static_cast<size_t>(pi)].renderScrubBlock(
+                dstL, dstR, numSamples, c->scrubBeat, c->scrubAge, c->scrubTotal);
+        }
+    }
+
+    // 3. Process Built-In Instruments (PolySynth / DrumRack) before effect inserts
+    for (const auto& dev : track.devices)
+    {
+        if (dev.bypassed)
+            continue;
+        if (dev.type == DeviceType::PolySynth)
+            rt.polySynth.process(workBuf, dev);
+        else if (dev.type == DeviceType::DrumRack)
+            rt.drumRack.process(workBuf, dev);
+    }
+
+    if (localMaxWarpLat > 0)
+    {
+        int prev = c->maxReportedWarpLatency.load(std::memory_order_relaxed);
+        while (localMaxWarpLat > prev
+               && !c->maxReportedWarpLatency.compare_exchange_weak(prev, localMaxWarpLat, std::memory_order_relaxed))
+        {
+        }
+    }
+    if (localHqCount > 0)
+        c->activeHqCacheCount.fetch_add(localHqCount, std::memory_order_relaxed);
+}
+
+void AudioEngine::renderMetronomeCallback(void* userCtx, juce::AudioBuffer<float>& mainBuf, int numSamples) noexcept
+{
+    auto* mc = static_cast<MetronomeRenderContext*>(userCtx);
+    mc->engine->renderMetronome(mainBuf, mc->curBeat, mc->curBeat + mc->blockBeats, mc->engine->project, numSamples);
+}
+
+// =============================================================================
+// Core Stereo Audio Engine Render Block (64-Bit Parallel DAG Console Mixer)
 // =============================================================================
 void AudioEngine::renderBlock(const float* const* inputChannelData, int numInputChannels,
                               float* const* outputChannelData, int numOutputChannels,
                               int numSamples, bool offlineMode)
+{
+    renderBlockWithListen(inputChannelData, numInputChannels, outputChannelData, numOutputChannels,
+                          nullptr, numSamples, offlineMode);
+}
+
+void AudioEngine::renderBlockWithListen(const float* const* inputChannelData, int numInputChannels,
+                                        float* const* outputChannelData, int numOutputChannels,
+                                        juce::AudioBuffer<float>* listenOut,
+                                        int numSamples, bool offlineMode)
 {
     juce::ScopedNoDenormals noDenormals;
 
@@ -1268,7 +1491,7 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
     const double tStart = juce::Time::getMillisecondCounterHiRes();
 
     for (int ch = 0; ch < numOutputChannels; ++ch)
-        if (outputChannelData[ch])
+        if (outputChannelData != nullptr && outputChannelData[ch] != nullptr)
             juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
 
     // Try locking in real-time, blocking lock in offline export (stack-allocated: zero heap allocations)
@@ -1283,14 +1506,6 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
         tryLock.emplace(projectLock);
         if (!tryLock->isLocked())
             return;
-    }
-
-    if (trackScratch.getNumSamples() < numSamples)
-    {
-        trackScratch.setSize(2, numSamples, false, false, true);
-        sendABuffer.setSize(2, numSamples, false, false, true);
-        sendBBuffer.setSize(2, numSamples, false, false, true);
-        masterScratch.setSize(2, numSamples, false, false, true);
     }
 
     ensureRuntimeCount(project.tracks.size());
@@ -1404,317 +1619,52 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
     const double scrubBeat = scrubBeatAtomic.load(std::memory_order_relaxed);
     const int scrubAge = std::max(0, scrubTotal - scrubRem);
 
-    // Check if any track is soloed (for Fender Studio Pro 8.2 Dim Solo!)
-    bool anySolo = false;
-    for (const auto& t : project.tracks)
-        if (t.soloed) { anySolo = true; break; }
+    SourceRenderContext srcCtx;
+    srcCtx.engine = this;
+    srcCtx.inputChannelData = inputChannelData;
+    srcCtx.numInputChannels = numInputChannels;
+    srcCtx.playing = playing;
+    srcCtx.offlineMode = offlineMode;
+    srcCtx.wrappedLoop = wrappedLoop;
+    srcCtx.curBeat = curBeat;
+    srcCtx.blockBeats = blockBeats;
+    srcCtx.scrubRem = scrubRem;
+    srcCtx.scrubAge = scrubAge;
+    srcCtx.scrubTotal = scrubTotal;
+    srcCtx.scrubBeat = scrubBeat;
 
-    sendABuffer.clear(0, numSamples);
-    sendBBuffer.clear(0, numSamples);
-    masterScratch.clear(0, numSamples);
+    MetronomeRenderContext metroCtx { this, curBeat, blockBeats };
+    MixerEngine::MetronomeFn metroFn = (playing && !offlineMode) ? &AudioEngine::renderMetronomeCallback : nullptr;
 
-    int maxReportedWarpLatency = 0;
+    const int mixerLatency = mixerEngine.processBlock(
+        project,
+        curBeat,
+        bpm,
+        outputChannelData,
+        numOutputChannels,
+        numSamples,
+        &AudioEngine::renderTrackSourceCallback,
+        &srcCtx,
+        metroFn,
+        &metroCtx,
+        listenOut);
 
-    // -------------------------------------------------------------------------
-    // Process Each Track
-    // -------------------------------------------------------------------------
-    for (size_t ti = 0; ti < project.tracks.size(); ++ti)
+    if (!offlineMode && outputChannelData != nullptr && outputChannelData[0] != nullptr)
     {
-        auto& track = project.tracks[ti];
-        auto& rt = *runtimes[ti];
-        trackScratch.clear(0, numSamples);
-
-        // 1. Live audio input monitoring for armed Audio / Guitar tracks
-        if ((track.monitorInput || (track.armed && recordingAtomic.load(std::memory_order_relaxed)))
-            && (track.type == TrackType::Audio || track.type == TrackType::Guitar)
-            && inputChannelData != nullptr && numInputChannels > 0 && inputChannelData[0] != nullptr)
-        {
-            trackScratch.addFrom(0, 0, inputChannelData[0], numSamples);
-            const float* inR = (numInputChannels > 1 && inputChannelData[1] != nullptr) ? inputChannelData[1] : inputChannelData[0];
-            trackScratch.addFrom(1, 0, inR, numSamples);
-        }
-
-        // 2. Schedule MIDI & Warped Audio Clips (Session Clip overrides Arrangement per track!)
-        if (playing)
-        {
-            auto triggerMidiClip = [&](const Clip& clip, double localStart, double localEnd, bool looped, double loopLen) {
-                if (clip.muted || clip.type != ClipType::Midi)
-                    return;
-
-                const double effectiveLoop = (looped && loopLen > 0.05) ? loopLen : std::max(0.25, clip.lengthBeats);
-                const double a = wrapBeat(localStart, effectiveLoop);
-                const double span = std::max(0.0, localEnd - localStart);
-                const double b = a + span;
-
-                for (const auto& note : clip.notes)
-                {
-                    const double noteStart = wrapBeat(note.startBeat, effectiveLoop);
-                    const double noteEnd = wrapBeat(note.startBeat + note.lengthBeats, effectiveLoop);
-
-                    auto hitWindow = [&](double t) -> bool {
-                        return beatInRange(t, a, b) || (b > effectiveLoop && beatInRange(t + effectiveLoop, a, b));
-                    };
-
-                    if (hitWindow(noteStart))
-                    {
-                        rt.polySynth.noteOn(note.pitch, note.velocity);
-                        rt.drumRack.noteOn(note.pitch, note.velocity);
-                        rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = true;
-                    }
-                    if (hitWindow(noteEnd) && rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))])
-                    {
-                        rt.polySynth.noteOff(note.pitch);
-                        rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = false;
-                    }
-                }
-            };
-
-            if (track.activeSessionSlot >= 0 && track.activeSessionSlot < kNumSessionScenes
-                && track.sessionClips[static_cast<size_t>(track.activeSessionSlot)].has_value())
-            {
-                const auto& clip = *track.sessionClips[static_cast<size_t>(track.activeSessionSlot)];
-                const double sStart = rt.sessionPlayBeat;
-                const double sEnd = sStart + blockBeats;
-                if (clip.type == ClipType::Midi)
-                {
-                    triggerMidiClip(clip, sStart, sEnd, true, std::max(0.5, clip.loopLengthBeats));
-                }
-                else if (clip.type == ClipType::Audio && clip.audio.isValid())
-                {
-                    rt.sessionWarpPlayer.renderBlock(trackScratch.getWritePointer(0),
-                                                     trackScratch.getWritePointer(1),
-                                                     numSamples,
-                                                     sStart,
-                                                     activeTempoMap,
-                                                     false);
-                    maxReportedWarpLatency = std::max(maxReportedWarpLatency,
-                                                      rt.sessionWarpPlayer.getReportedEngineLatencySamples());
-                }
-                rt.sessionPlayBeat = wrapBeat(sEnd, std::max(0.5, clip.loopLengthBeats));
-            }
-            else
-            {
-                if (wrappedLoop)
-                    rt.resetAllNotes();
-
-                // MIDI arrangement clips
-                for (const auto& clip : track.arrangementClips)
-                {
-                    if (clip.type != ClipType::Midi)
-                        continue;
-                    const double clipEnd = clip.startBeat + clip.lengthBeats;
-                    if (curBeat + blockBeats <= clip.startBeat || curBeat >= clipEnd)
-                        continue;
-
-                    const double localStart = std::max(0.0, curBeat - clip.startBeat);
-                    const double localEnd = std::min(clip.lengthBeats, (curBeat + blockBeats) - clip.startBeat);
-                    triggerMidiClip(clip, localStart, localEnd, clip.looping, clip.loopLengthBeats);
-                }
-
-                // Warped / Followed / Unwarped Audio arrangement clips via lock-free ClipWarpPlayer
-                float* dstL = trackScratch.getWritePointer(0);
-                float* dstR = trackScratch.getWritePointer(1);
-                for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
-                {
-                    auto& player = rt.arrangementWarpPlayers[static_cast<size_t>(pi)];
-                    if (player.renderBlock(dstL, dstR, numSamples, curBeat, activeTempoMap, wrappedLoop))
-                        maxReportedWarpLatency = std::max(maxReportedWarpLatency, player.getReportedEngineLatencySamples());
-                }
-            }
-        }
-        else if (scrubRem > 0 && !offlineMode)
-        {
-            float* dstL = trackScratch.getWritePointer(0);
-            float* dstR = trackScratch.getWritePointer(1);
-            for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
-            {
-                rt.arrangementWarpPlayers[static_cast<size_t>(pi)].renderScrubBlock(
-                    dstL, dstR, numSamples, scrubBeat, scrubAge, scrubTotal);
-            }
-        }
-
-        // 3. Process Horizontal Device Chain (Instrument -> Amp -> EQ -> Comp -> Verb -> Delay -> VST3)
-        juce::AudioBuffer<float> trackSlice(trackScratch.getArrayOfWritePointers(), 2, numSamples);
-        for (const auto& dev : track.devices)
-        {
-            if (dev.bypassed)
-                continue;
-            switch (dev.type)
-            {
-                case DeviceType::PolySynth:
-                    rt.polySynth.process(trackSlice, dev);
-                    break;
-                case DeviceType::DrumRack:
-                    rt.drumRack.process(trackSlice, dev);
-                    break;
-                case DeviceType::FenderAmp:
-                    rt.fenderAmp.process(trackSlice, dev);
-                    break;
-                case DeviceType::ParametricEQ:
-                    rt.eq.process(trackSlice, dev);
-                    break;
-                case DeviceType::StudioCompressor:
-                    rt.compressor.process(trackSlice, dev);
-                    break;
-                case DeviceType::StudioVerb:
-                    rt.verb.process(trackSlice, dev);
-                    break;
-                case DeviceType::StereoDelay:
-                    rt.delay.process(trackSlice, dev, bpm);
-                    break;
-                case DeviceType::Vst3Plugin:
-                {
-                    if (auto inst = pluginHost.getOrCreateInstance(dev.id, dev.pluginIdentifier, currentSampleRate, currentBlockSize))
-                    {
-                        juce::MidiBuffer emptyMidi;
-                        inst->processBlock(trackSlice, emptyMidi);
-                    }
-                    break;
-                }
-            }
-        }
-
-        // 4. Track Volume + Trim Gain + Volume Automation + Pan + Solo / Fender Dim Solo
-        float autoScale = 1.0f;
-        if (track.volumeAutomation.enabled)
-        {
-            const float norm = track.volumeAutomation.evaluateAt(curBeat, 0.78f);
-            // Map 0..1 to -48..+6 dB curve (0.78 ~= 0 dB unity)
-            const float autoDb = (norm <= 0.01f) ? -60.0f : (-48.0f + norm * 54.0f);
-            autoScale = dbToGain(autoDb);
-        }
-
-        float totalGain = dbToGain(track.volumeDb + track.trimDb) * autoScale;
-        if (track.muted)
-        {
-            totalGain = 0.0f;
-        }
-        else if (anySolo && !track.soloed)
-        {
-            // Fender Studio Pro 8.2 Dim Solo: -12 dB contextual dim instead of hard mute!
-            totalGain *= project.dimSoloEnabled ? dbToGain(-12.0f) : 0.0f;
-        }
-
-        const float panAngle = (std::clamp(track.pan, -1.0f, 1.0f) + 1.0f) * 0.25f * 3.14159265f;
-        const float panL = std::cos(panAngle) * 1.41421356f;
-        const float panR = std::sin(panAngle) * 1.41421356f;
-
-        const float gL = totalGain * panL;
-        const float gR = totalGain * panR;
-        const float sendAG = totalGain * dbToGain(track.sendADb);
-        const float sendBG = totalGain * dbToGain(track.sendBDb);
-
-        const float* tL = trackSlice.getReadPointer(0);
-        const float* tR = trackSlice.getReadPointer(1);
-        float* mL = masterScratch.getWritePointer(0);
-        float* mR = masterScratch.getWritePointer(1);
-        float* saL = sendABuffer.getWritePointer(0);
-        float* saR = sendABuffer.getWritePointer(1);
-        float* sbL = sendBBuffer.getWritePointer(0);
-        float* sbR = sendBBuffer.getWritePointer(1);
-
-        float pkL = 0.0f, pkR = 0.0f, sqL = 0.0f, sqR = 0.0f;
-        for (int s = 0; s < numSamples; ++s)
-        {
-            const float outL = tL[s] * gL;
-            const float outR = tR[s] * gR;
-            mL[s] += outL;
-            mR[s] += outR;
-
-            if (sendAG > 1e-4f)
-            {
-                saL[s] += tL[s] * sendAG;
-                saR[s] += tR[s] * sendAG;
-            }
-            if (sendBG > 1e-4f)
-            {
-                sbL[s] += tL[s] * sendBG;
-                sbR[s] += tR[s] * sendBG;
-            }
-
-            pkL = std::max(pkL, std::abs(outL));
-            pkR = std::max(pkR, std::abs(outR));
-            sqL += outL * outL;
-            sqR += outR * outR;
-        }
-
-        // Smooth meter decay
-        rt.peakL = std::max(pkL, rt.peakL * 0.84f);
-        rt.peakR = std::max(pkR, rt.peakR * 0.84f);
-        rt.rmsL = std::sqrt(sqL / static_cast<float>(numSamples));
-        rt.rmsR = std::sqrt(sqR / static_cast<float>(numSamples));
+        const float* outR = (numOutputChannels > 1 && outputChannelData[1] != nullptr)
+            ? outputChannelData[1]
+            : outputChannelData[0];
+        pushSpectrumSamples(outputChannelData[0], outR, numSamples);
     }
-
-    // -------------------------------------------------------------------------
-    // Process Global Return Buses (Return A: Studio Verb, Return B: Sync Delay)
-    // -------------------------------------------------------------------------
-    {
-        juce::AudioBuffer<float> saSlice(sendABuffer.getArrayOfWritePointers(), 2, numSamples);
-        DeviceState verbReturn = DeviceState::makeDefault(DeviceType::StudioVerb);
-        verbReturn.setParam("size", 0.78f);
-        verbReturn.setParam("damping", 0.40f);
-        verbReturn.setParam("width", 0.95f);
-        verbReturn.setParam("mix", 1.0f);
-        returnAVerb.process(saSlice, verbReturn);
-
-        const float retAG = dbToGain(project.returnAVerbDb);
-        masterScratch.addFrom(0, 0, saSlice, 0, 0, numSamples, retAG);
-        masterScratch.addFrom(1, 0, saSlice, 1, 0, numSamples, retAG);
-
-        juce::AudioBuffer<float> sbSlice(sendBBuffer.getArrayOfWritePointers(), 2, numSamples);
-        DeviceState delReturn = DeviceState::makeDefault(DeviceType::StereoDelay);
-        delReturn.setParam("divL", 2.0f); // 1/8 Dotted
-        delReturn.setParam("divR", 3.0f); // 1/4
-        delReturn.setParam("feedback", 0.42f);
-        delReturn.setParam("mix", 1.0f);
-        returnBDelay.process(sbSlice, delReturn, bpm);
-
-        const float retBG = dbToGain(project.returnBDelayDb);
-        masterScratch.addFrom(0, 0, sbSlice, 0, 0, numSamples, retBG);
-        masterScratch.addFrom(1, 0, sbSlice, 1, 0, numSamples, retBG);
-    }
-
-    // -------------------------------------------------------------------------
-    // Metronome + Master Bus Volume + Master Brickwall Limiter
-    // -------------------------------------------------------------------------
-    juce::AudioBuffer<float> masterSlice(masterScratch.getArrayOfWritePointers(), 2, numSamples);
-    if (playing && !offlineMode)
-        renderMetronome(masterSlice, curBeat, curBeat + blockBeats, project, numSamples);
-
-    const float masterGain = dbToGain(project.masterVolumeDb);
-    masterSlice.applyGain(masterGain);
-    masterLimiter.process(masterSlice, project.masterLimiterEnabled);
-
-    // Copy to hardware output + measure Master Peak/RMS + push FFT spectrum
-    const float* mL = masterSlice.getReadPointer(0);
-    const float* mR = masterSlice.getReadPointer(1);
-    float mPkL = 0.0f, mPkR = 0.0f, mSqL = 0.0f, mSqR = 0.0f;
-    for (int s = 0; s < numSamples; ++s)
-    {
-        const float l = std::isfinite(mL[s]) ? mL[s] : 0.0f;
-        const float r = std::isfinite(mR[s]) ? mR[s] : 0.0f;
-        if (outputChannelData[0]) outputChannelData[0][s] = l;
-        if (numOutputChannels > 1 && outputChannelData[1]) outputChannelData[1][s] = r;
-        mPkL = std::max(mPkL, std::abs(l));
-        mPkR = std::max(mPkR, std::abs(r));
-        mSqL += l * l;
-        mSqR += r * r;
-    }
-
-    masterPeakL.store(std::max(mPkL, masterPeakL.load(std::memory_order_relaxed) * 0.85f), std::memory_order_relaxed);
-    masterPeakR.store(std::max(mPkR, masterPeakR.load(std::memory_order_relaxed) * 0.85f), std::memory_order_relaxed);
-    masterRmsL.store(std::sqrt(mSqL / static_cast<float>(numSamples)), std::memory_order_relaxed);
-    masterRmsR.store(std::sqrt(mSqR / static_cast<float>(numSamples)), std::memory_order_relaxed);
-
-    if (!offlineMode)
-        pushSpectrumSamples(mL, mR, numSamples);
 
     if (playing)
         playheadBeatAtomic.store(nextBeat, std::memory_order_relaxed);
     else if (scrubRem > 0)
         scrubRemainingSamplesAtomic.store(std::max(0, scrubRem - numSamples), std::memory_order_release);
 
-    reportedWarpLatencyAtomic.store(maxReportedWarpLatency, std::memory_order_relaxed);
+    reportedWarpLatencyAtomic.store(srcCtx.maxReportedWarpLatency.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    reportedMixerLatencyAtomic.store(mixerLatency, std::memory_order_relaxed);
+    hqCacheActiveCountAtomic.store(srcCtx.activeHqCacheCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
     const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - tStart;
     const double budgetMs = (static_cast<double>(numSamples) / currentSampleRate) * 1000.0;
@@ -1758,6 +1708,7 @@ void AudioEngine::copySpectrumMagnitudes(std::array<float, kFftSize / 2>& outMag
 
 EngineTelemetry AudioEngine::getTelemetry() const
 {
+    // 100% LOCK-FREE telemetry snapshot (never acquires projectLock — safe at 60 fps with 100 channels!)
     EngineTelemetry t;
     t.playing = playingAtomic.load(std::memory_order_relaxed);
     t.recording = recordingAtomic.load(std::memory_order_relaxed);
@@ -1765,39 +1716,49 @@ EngineTelemetry AudioEngine::getTelemetry() const
     t.sampleRate = currentSampleRate;
     t.bufferSize = currentBlockSize;
     t.warpLatencySamples = reportedWarpLatencyAtomic.load(std::memory_order_relaxed);
+    t.mixerLatencySamples = reportedMixerLatencyAtomic.load(std::memory_order_relaxed);
+    t.hqCacheActiveCount = hqCacheActiveCountAtomic.load(std::memory_order_relaxed);
     t.hqCachePendingJobs = stretchCache.getStats().pendingJobs;
     t.cpuLoad = cpuLoadAtomic.load(std::memory_order_relaxed);
-    t.masterMeter.peakL = masterPeakL.load(std::memory_order_relaxed);
-    t.masterMeter.peakR = masterPeakR.load(std::memory_order_relaxed);
-    t.masterMeter.rmsL = masterRmsL.load(std::memory_order_relaxed);
-    t.masterMeter.rmsR = masterRmsR.load(std::memory_order_relaxed);
-    t.limiterGrDb = masterLimiter.getGainReductionDb();
+    t.anySoloActive = anySoloActiveAtomic.load(std::memory_order_relaxed);
+
+    const auto mainM = mixerEngine.readMainMeter();
+    t.masterMeter.peakL = mainM.peakL;
+    t.masterMeter.peakR = mainM.peakR;
+    t.masterMeter.rmsL = mainM.rmsL;
+    t.masterMeter.rmsR = mainM.rmsR;
+    t.masterMeter.clipL = mainM.clipL;
+    t.masterMeter.clipR = mainM.clipR;
+    t.limiterGrDb = mainM.limiterGrDb;
+    t.masterLufsMomentary = mainM.lufsMomentary;
+    t.masterLufsShortTerm = mainM.lufsShortTerm;
+    t.masterLufsIntegrated = mainM.lufsIntegrated;
+
+    const auto listenM = mixerEngine.readListenBusMeter();
+    t.listenBusMeter.peakL = listenM.peakL;
+    t.listenBusMeter.peakR = listenM.peakR;
+    t.listenBusMeter.rmsL = listenM.rmsL;
+    t.listenBusMeter.rmsR = listenM.rmsR;
+    t.listenBusMeter.clipL = listenM.clipL;
+    t.listenBusMeter.clipR = listenM.clipR;
 
     if (auto* dev = deviceManager.getCurrentAudioDevice())
         t.activeDeviceName = dev->getTypeName() + ": " + dev->getName();
     else
         t.activeDeviceName = "Offline / Virtual Engine";
 
-    const juce::ScopedTryLock sl(projectLock);
-    if (sl.isLocked())
+    const size_t nCh = mixerEngine.getMeterChannelCount();
+    t.trackMeters.resize(nCh);
+    for (size_t i = 0; i < nCh; ++i)
     {
-        int cachedActive = 0;
-        t.trackMeters.resize(runtimes.size());
-        for (size_t i = 0; i < runtimes.size(); ++i)
-        {
-            t.trackMeters[i].peakL = runtimes[i]->peakL;
-            t.trackMeters[i].peakR = runtimes[i]->peakR;
-            t.trackMeters[i].rmsL = runtimes[i]->rmsL;
-            t.trackMeters[i].rmsR = runtimes[i]->rmsR;
-            t.trackMeters[i].compGrDb = runtimes[i]->compressor.getGainReductionDb();
-
-            for (int pi = 0; pi < runtimes[i]->activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
-                if (runtimes[i]->arrangementWarpPlayers[static_cast<size_t>(pi)].isUsingHqCache())
-                    ++cachedActive;
-            if (runtimes[i]->sessionWarpPlayer.isUsingHqCache())
-                ++cachedActive;
-        }
-        t.hqCacheActiveCount = cachedActive;
+        const auto m = mixerEngine.readChannelMeter(i);
+        t.trackMeters[i].peakL = m.peakL;
+        t.trackMeters[i].peakR = m.peakR;
+        t.trackMeters[i].rmsL = m.rmsL;
+        t.trackMeters[i].rmsR = m.rmsR;
+        t.trackMeters[i].compGrDb = m.compGrDb;
+        t.trackMeters[i].clipL = m.clipL;
+        t.trackMeters[i].clipR = m.clipR;
     }
     return t;
 }

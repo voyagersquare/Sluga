@@ -314,6 +314,32 @@ juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relat
         tObj->setProperty("tempoMode", static_cast<int>(t.tempoMode));
         tObj->setProperty("warpGroupId", t.warpGroupId);
 
+        // Format v4: Studio Console Mixer fields
+        tObj->setProperty("outputTargetId", t.outputTargetId);
+        tObj->setProperty("soloSafe", t.soloSafe);
+        tObj->setProperty("phaseInvert", t.phaseInvert);
+        tObj->setProperty("hiddenInMixer", t.hiddenInMixer);
+        tObj->setProperty("insertsBypassed", t.insertsBypassed);
+        tObj->setProperty("busMonoMode", t.busMonoMode);
+        tObj->setProperty("busMixFx", static_cast<int>(t.busMixFx));
+        tObj->setProperty("busMixFxDrive", t.busMixFxDrive);
+        tObj->setProperty("automationMode", static_cast<int>(t.automationMode));
+        tObj->setProperty("vcaChannelId", t.vcaChannelId);
+        tObj->setProperty("groupId", t.groupId);
+
+        juce::Array<juce::var> sendsArr;
+        for (const auto& s : t.sends)
+        {
+            auto* sObj = new juce::DynamicObject();
+            sObj->setProperty("id", s.id);
+            sObj->setProperty("targetId", s.targetChannelId);
+            sObj->setProperty("levelDb", s.levelDb);
+            sObj->setProperty("preFader", s.preFader);
+            sObj->setProperty("bypassed", s.bypassed);
+            sendsArr.add(juce::var(sObj));
+        }
+        tObj->setProperty("sends", sendsArr);
+
         juce::Array<juce::var> devArr;
         for (const auto& d : t.devices)
             devArr.add(serializeDevice(d));
@@ -364,6 +390,61 @@ juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relat
         tracksArr.add(juce::var(tObj));
     }
     root->setProperty("tracks", tracksArr);
+
+    // Format v4: Mixer Groups, Main Channel, Listen Bus & Mixer Settings
+    juce::Array<juce::var> groupsArr;
+    for (const auto& g : p.mixerGroups)
+    {
+        auto* gObj = new juce::DynamicObject();
+        gObj->setProperty("id", g.id);
+        gObj->setProperty("name", g.name);
+        gObj->setProperty("colour", g.colour.toString());
+        gObj->setProperty("enabled", g.enabled);
+        gObj->setProperty("linkFader", g.linkFader);
+        gObj->setProperty("linkMute", g.linkMute);
+        gObj->setProperty("linkSolo", g.linkSolo);
+        gObj->setProperty("linkRecord", g.linkRecord);
+        juce::Array<juce::var> members;
+        for (const auto& mid : g.memberChannelIds)
+            members.add(mid);
+        gObj->setProperty("members", members);
+        groupsArr.add(juce::var(gObj));
+    }
+    root->setProperty("mixerGroups", groupsArr);
+
+    auto* mainObj = new juce::DynamicObject();
+    mainObj->setProperty("muted", p.mainChannel.muted);
+    mainObj->setProperty("monoCheck", p.mainChannel.monoCheck);
+    mainObj->setProperty("preInsertsBypassed", p.mainChannel.preInsertsBypassed);
+    mainObj->setProperty("postInsertsBypassed", p.mainChannel.postInsertsBypassed);
+    juce::Array<juce::var> preInsArr, postInsArr;
+    for (const auto& d : p.mainChannel.preFaderInserts)
+        preInsArr.add(serializeDevice(d));
+    for (const auto& d : p.mainChannel.postFaderInserts)
+        postInsArr.add(serializeDevice(d));
+    mainObj->setProperty("preFaderInserts", preInsArr);
+    mainObj->setProperty("postFaderInserts", postInsArr);
+    root->setProperty("mainChannel", juce::var(mainObj));
+
+    auto* lbObj = new juce::DynamicObject();
+    lbObj->setProperty("enabled", p.listenBus.enabled);
+    lbObj->setProperty("soloThroughListenBus", p.listenBus.soloThroughListenBus);
+    lbObj->setProperty("volumeDb", p.listenBus.volumeDb);
+    lbObj->setProperty("dimActive", p.listenBus.dimActive);
+    lbObj->setProperty("outputBus", p.listenBus.outputBus);
+    root->setProperty("listenBus", juce::var(lbObj));
+
+    auto* msObj = new juce::DynamicObject();
+    msObj->setProperty("panLaw", static_cast<int>(p.mixerSettings.panLaw));
+    msObj->setProperty("dimSoloLevelDb", p.mixerSettings.dimSoloLevelDb);
+    msObj->setProperty("meterTapMode", static_cast<int>(p.mixerSettings.meterTapMode));
+    msObj->setProperty("showRmsMeters", p.mixerSettings.showRmsMeters);
+    msObj->setProperty("showIoSection", p.mixerSettings.showIoSection);
+    msObj->setProperty("narrowChannels", p.mixerSettings.narrowChannels);
+    msObj->setProperty("groupsSuspended", p.mixerSettings.groupsSuspended);
+    msObj->setProperty("channelTypeFilterMask", static_cast<int>(p.mixerSettings.channelTypeFilterMask));
+    msObj->setProperty("dockedHeightPx", p.mixerSettings.dockedHeightPx);
+    root->setProperty("mixerSettings", juce::var(msObj));
 
     return juce::JSON::toString(juce::var(root), false);
 }
@@ -487,14 +568,14 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
             Track t;
             t.id = tv.getProperty("id", makeUniqueId("trk")).toString();
             t.name = tv.getProperty("name", "Track").toString();
-            t.type = static_cast<TrackType>(static_cast<int>(tv.getProperty("type", 0)));
+            t.type = static_cast<TrackType>(std::clamp(static_cast<int>(tv.getProperty("type", 0)), 0, 7));
             t.colour = juce::Colour::fromString(tv.getProperty("colour", "ff38bdf8").toString());
             t.inputBus = tv.getProperty("inputBus", "In 1-2").toString();
-            t.outputBus = tv.getProperty("outputBus", "Master").toString();
+            t.outputBus = tv.getProperty("outputBus", "Main").toString();
             t.volumeDb = static_cast<float>(tv.getProperty("volumeDb", 0.0));
             t.trimDb = static_cast<float>(tv.getProperty("trimDb", 0.0));
             t.pan = static_cast<float>(tv.getProperty("pan", 0.0));
-            t.sendADb = static_cast<float>(tv.getProperty("sendADb", -24.0));
+            t.sendADb = static_cast<float>(tv.getProperty("sendADb", -60.0));
             t.sendBDb = static_cast<float>(tv.getProperty("sendBDb", -60.0));
             t.muted = static_cast<bool>(tv.getProperty("muted", false));
             t.soloed = static_cast<bool>(tv.getProperty("soloed", false));
@@ -504,6 +585,35 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
             t.tempoMode = static_cast<TrackTempoMode>(std::clamp(
                 static_cast<int>(tv.getProperty("tempoMode", static_cast<int>(TrackTempoMode::Timestretch))), 0, 2));
             t.warpGroupId = std::max(0, static_cast<int>(tv.getProperty("warpGroupId", 0)));
+
+            // Format v4 Studio Console Mixer fields (safe defaults for v1-v3 projects)
+            t.outputTargetId = tv.getProperty("outputTargetId",
+                t.type == TrackType::Vca ? "" : kMainChannelId).toString();
+            t.soloSafe = static_cast<bool>(tv.getProperty("soloSafe", t.type == TrackType::Fx));
+            t.phaseInvert = static_cast<bool>(tv.getProperty("phaseInvert", false));
+            t.hiddenInMixer = static_cast<bool>(tv.getProperty("hiddenInMixer", false));
+            t.insertsBypassed = static_cast<bool>(tv.getProperty("insertsBypassed", false));
+            t.busMonoMode = static_cast<bool>(tv.getProperty("busMonoMode", false));
+            t.busMixFx = static_cast<BusMixFxType>(std::clamp(static_cast<int>(tv.getProperty("busMixFx", 0)), 0, 3));
+            t.busMixFxDrive = std::clamp(static_cast<float>(tv.getProperty("busMixFxDrive", 0.35)), 0.0f, 1.0f);
+            t.automationMode = static_cast<AutomationMode>(std::clamp(static_cast<int>(tv.getProperty("automationMode", 0)), 0, 4));
+            t.vcaChannelId = tv.getProperty("vcaChannelId", "").toString();
+            t.groupId = tv.getProperty("groupId", "").toString();
+
+            if (auto* sendsArr = tv.getProperty("sends", {}).getArray())
+            {
+                for (const auto& sv : *sendsArr)
+                {
+                    SendSlot s;
+                    s.id = sv.getProperty("id", makeUniqueId("snd")).toString();
+                    s.targetChannelId = sv.getProperty("targetId", "").toString();
+                    s.levelDb = std::clamp(static_cast<float>(sv.getProperty("levelDb", -24.0)), kFaderMinDb, kFaderMaxDb);
+                    s.preFader = static_cast<bool>(sv.getProperty("preFader", false));
+                    s.bypassed = static_cast<bool>(sv.getProperty("bypassed", false));
+                    if (s.targetChannelId.isNotEmpty())
+                        t.sends.push_back(std::move(s));
+                }
+            }
 
             if (auto* devArr = tv.getProperty("devices", {}).getArray())
                 for (const auto& dv : *devArr)
@@ -529,7 +639,7 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
                     for (const auto& pt : *pts)
                         t.volumeAutomation.points.push_back({
                             static_cast<double>(pt.getProperty("b", 0.0)),
-                            static_cast<float>(pt.getProperty("v", 0.78))
+                            static_cast<float>(pt.getProperty("v", 0.75))
                         });
                 }
             }
@@ -552,6 +662,66 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
 
             p.tracks.push_back(std::move(t));
         }
+    }
+
+    // Format v4: Mixer Groups, Main Channel, Listen Bus & Mixer Settings
+    if (auto* groupsArr = parsed.getProperty("mixerGroups", {}).getArray())
+    {
+        for (const auto& gv : *groupsArr)
+        {
+            MixerGroup g;
+            g.id = gv.getProperty("id", makeUniqueId("grp")).toString();
+            g.name = gv.getProperty("name", "Group").toString();
+            g.colour = juce::Colour::fromString(gv.getProperty("colour", "ff38bdf8").toString());
+            g.enabled = static_cast<bool>(gv.getProperty("enabled", true));
+            g.linkFader = static_cast<bool>(gv.getProperty("linkFader", true));
+            g.linkMute = static_cast<bool>(gv.getProperty("linkMute", true));
+            g.linkSolo = static_cast<bool>(gv.getProperty("linkSolo", true));
+            g.linkRecord = static_cast<bool>(gv.getProperty("linkRecord", true));
+            if (auto* members = gv.getProperty("members", {}).getArray())
+                for (const auto& mv : *members)
+                    g.memberChannelIds.push_back(mv.toString());
+            p.mixerGroups.push_back(std::move(g));
+        }
+    }
+
+    const auto mainVar = parsed.getProperty("mainChannel", {});
+    if (mainVar.isObject())
+    {
+        p.mainChannel.muted = static_cast<bool>(mainVar.getProperty("muted", false));
+        p.mainChannel.monoCheck = static_cast<bool>(mainVar.getProperty("monoCheck", false));
+        p.mainChannel.preInsertsBypassed = static_cast<bool>(mainVar.getProperty("preInsertsBypassed", false));
+        p.mainChannel.postInsertsBypassed = static_cast<bool>(mainVar.getProperty("postInsertsBypassed", false));
+        if (auto* preArr = mainVar.getProperty("preFaderInserts", {}).getArray())
+            for (const auto& dv : *preArr)
+                p.mainChannel.preFaderInserts.push_back(deserializeDevice(dv));
+        if (auto* postArr = mainVar.getProperty("postFaderInserts", {}).getArray())
+            for (const auto& dv : *postArr)
+                p.mainChannel.postFaderInserts.push_back(deserializeDevice(dv));
+    }
+
+    const auto lbVar = parsed.getProperty("listenBus", {});
+    if (lbVar.isObject())
+    {
+        p.listenBus.enabled = static_cast<bool>(lbVar.getProperty("enabled", false));
+        p.listenBus.soloThroughListenBus = static_cast<bool>(lbVar.getProperty("soloThroughListenBus", false));
+        p.listenBus.volumeDb = std::clamp(static_cast<float>(lbVar.getProperty("volumeDb", 0.0)), kFaderMinDb, kFaderMaxDb);
+        p.listenBus.dimActive = static_cast<bool>(lbVar.getProperty("dimActive", false));
+        p.listenBus.outputBus = lbVar.getProperty("outputBus", "Out 3-4").toString();
+    }
+
+    const auto msVar = parsed.getProperty("mixerSettings", {});
+    if (msVar.isObject())
+    {
+        p.mixerSettings.panLaw = static_cast<PanLaw>(std::clamp(static_cast<int>(msVar.getProperty("panLaw", 1)), 0, 3));
+        p.mixerSettings.dimSoloLevelDb = std::clamp(static_cast<float>(msVar.getProperty("dimSoloLevelDb", -12.0)), -24.0f, -6.0f);
+        p.mixerSettings.meterTapMode = static_cast<MeterTapMode>(std::clamp(static_cast<int>(msVar.getProperty("meterTapMode", 1)), 0, 1));
+        p.mixerSettings.showRmsMeters = static_cast<bool>(msVar.getProperty("showRmsMeters", true));
+        p.mixerSettings.showIoSection = static_cast<bool>(msVar.getProperty("showIoSection", false));
+        p.mixerSettings.narrowChannels = static_cast<bool>(msVar.getProperty("narrowChannels", false));
+        p.mixerSettings.groupsSuspended = static_cast<bool>(msVar.getProperty("groupsSuspended", false));
+        p.mixerSettings.channelTypeFilterMask = static_cast<uint32_t>(static_cast<int>(msVar.getProperty("channelTypeFilterMask", static_cast<int>(kFilterAll))));
+        p.mixerSettings.dockedHeightPx = std::clamp(static_cast<int>(msVar.getProperty("dockedHeightPx", 320)), 180, 620);
     }
 
     outProject = std::move(p);

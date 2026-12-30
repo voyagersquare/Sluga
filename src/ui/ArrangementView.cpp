@@ -320,7 +320,7 @@ void ArrangementView::paint(juce::Graphics& g)
             g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
             g.drawText(txt, r, juce::Justification::centred, false);
         };
-        drawBadge(12, rowY + 30, "M", track.muted, theme::accentMute);
+        drawBadge(12, rowY + 30, "M", track.muted, theme::accentRed);
         drawBadge(38, rowY + 30, "S", track.soloed, theme::accentSolo);
         drawBadge(64, rowY + 30, "R", track.armed, theme::accentRed);
         drawBadge(90, rowY + 30, "A", track.showAutomation, theme::accentAmber);
@@ -328,7 +328,7 @@ void ArrangementView::paint(juce::Graphics& g)
         // Volume dB text
         g.setColour(theme::textMuted);
         g.setFont(juce::Font(juce::FontOptions(10.0f)));
-        g.drawText(juce::String(track.volumeDb, 1) + " dB", 118, rowY + 30, 52, 18, juce::Justification::centredLeft, false);
+        g.drawText(mixer_math::formatDbReadout(track.volumeDb) + " dB", 118, rowY + 30, 52, 18, juce::Justification::centredLeft, false);
 
         // Vertical Mini Peak Meter on right edge of track header
         MeterSnapshot ms;
