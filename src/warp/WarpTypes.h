@@ -128,7 +128,8 @@ struct TempoMapPoint
 struct TransientCandidate
 {
     int64_t samplePosition = 0;
-    float strength = 0.0f; // normalized 0..1
+    float strength = 0.0f;      // normalized 0..1
+    bool userCreated = false;   // true when manually created by the user (preserved across Sensitivity re-analysis)
 };
 
 struct AnalysisSummary

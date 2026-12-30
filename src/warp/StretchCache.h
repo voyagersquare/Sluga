@@ -142,6 +142,7 @@ public:
         const std::atomic<bool>* secondaryCancelFlag = nullptr);
 
     StretchCacheStats getStats() const;
+    int getPendingJobsCount() const noexcept { return std::max(0, pendingJobsAtomic.load(std::memory_order_relaxed)); }
 
 private:
     class RenderJob;

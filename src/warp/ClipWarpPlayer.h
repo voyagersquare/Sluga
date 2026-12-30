@@ -155,7 +155,8 @@ private:
                              int numSamples,
                              double blockStartBeat,
                              const TempoMap& tempoMap,
-                             bool transportWrappedLoop) noexcept;
+                             bool transportWrappedLoop,
+                             int splitDepth = 0) noexcept;
     float computeClipFadeGain(const ClipWarpConfig& cfg, double effLocalBeat) const noexcept;
     static float dbToLinearGain(float db) noexcept;
 

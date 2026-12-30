@@ -1,6 +1,7 @@
 #include "engine/AudioEngine.h"
 #include "model/ProjectSerializer.h"
 #include "services/FileUtils.h"
+#include "services/PreferencesManager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -149,17 +150,34 @@ bool AudioEngine::isClipUsingHqCache(int trackIndex, bool isSession, int clipInd
     return false;
 }
 
-juce::String AudioEngine::initializeAudioDevice()
+juce::String AudioEngine::initializeAudioDevice(const AppPreferences* savedPrefs)
 {
     if (audioDeviceStarted)
         return {};
 
-    // Try 2 inputs, 2 outputs first; fall back to 0 inputs, 2 outputs if no mic/interface
-    auto err = deviceManager.initialiseWithDefaultDevices(2, 2);
-    if (err.isNotEmpty())
-        err = deviceManager.initialiseWithDefaultDevices(0, 2);
+    juce::String notice;
+    juce::String err;
 
-    if (err.isEmpty())
+    // 1. If user previously saved a preferred audio/ASIO driver & device, try restoring it first!
+    if (savedPrefs != nullptr && savedPrefs->audioDeviceType.isNotEmpty())
+    {
+        err = applyAudioPreferences(*savedPrefs);
+        if (err.isNotEmpty())
+        {
+            notice = "Spremljeni audio/ASIO uredjaj nije dostupan (" + err + ") — prebaceno na zadani uredjaj.";
+            err.clear();
+        }
+    }
+
+    // 2. Fallback to system default device (2 in / 2 out -> 0 in / 2 out)
+    if (deviceManager.getCurrentAudioDevice() == nullptr)
+    {
+        err = deviceManager.initialiseWithDefaultDevices(2, 2);
+        if (err.isNotEmpty())
+            err = deviceManager.initialiseWithDefaultDevices(0, 2);
+    }
+
+    if (err.isEmpty() && deviceManager.getCurrentAudioDevice() != nullptr)
     {
         deviceManager.addAudioCallback(this);
         for (const auto& info : juce::MidiInput::getAvailableDevices())
@@ -169,7 +187,155 @@ juce::String AudioEngine::initializeAudioDevice()
         }
         audioDeviceStarted = true;
     }
-    return err;
+
+    return err.isNotEmpty() ? err : notice;
+}
+
+juce::String AudioEngine::applyAudioPreferences(const AppPreferences& prefs)
+{
+    if (prefs.audioDeviceType.isEmpty())
+        return {};
+
+    // Ensure device types are populated (ASIO, Windows Audio, DirectSound, ALSA, etc.)
+    const auto& types = deviceManager.getAvailableDeviceTypes();
+    juce::AudioIODeviceType* matchedType = nullptr;
+    for (auto* t : types)
+    {
+        if (t != nullptr && t->getTypeName().equalsIgnoreCase(prefs.audioDeviceType))
+        {
+            matchedType = t;
+            break;
+        }
+    }
+    if (matchedType == nullptr)
+        return "Audio driver '" + prefs.audioDeviceType + "' nije pronadjen na ovom sustavu.";
+
+    deviceManager.setCurrentAudioDeviceType(matchedType->getTypeName(), true);
+
+    auto setup = deviceManager.getAudioDeviceSetup();
+    if (prefs.audioOutputDeviceName.isNotEmpty())
+        setup.outputDeviceName = prefs.audioOutputDeviceName;
+    if (prefs.audioInputDeviceName.isNotEmpty())
+        setup.inputDeviceName = prefs.audioInputDeviceName;
+    if (prefs.audioSampleRate >= 8000.0)
+        setup.sampleRate = prefs.audioSampleRate;
+    if (prefs.audioBufferSize >= 16)
+        setup.bufferSize = prefs.audioBufferSize;
+    setup.useDefaultInputChannels = true;
+    setup.useDefaultOutputChannels = true;
+
+    const juce::String setupErr = deviceManager.setAudioDeviceSetup(setup, true);
+    if (setupErr.isEmpty() && !audioDeviceStarted && deviceManager.getCurrentAudioDevice() != nullptr)
+    {
+        deviceManager.addAudioCallback(this);
+        audioDeviceStarted = true;
+    }
+    return setupErr;
+}
+
+AppPreferences AudioEngine::captureAudioPreferences(const AppPreferences& basePrefs) const
+{
+    AppPreferences out = basePrefs;
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+    {
+        const auto activeType = deviceManager.getCurrentAudioDeviceType();
+        if (activeType.isNotEmpty())
+            out.audioDeviceType = activeType;
+        const auto setup = deviceManager.getAudioDeviceSetup();
+        if (setup.outputDeviceName.isNotEmpty())
+            out.audioOutputDeviceName = setup.outputDeviceName;
+        if (setup.inputDeviceName.isNotEmpty())
+            out.audioInputDeviceName = setup.inputDeviceName;
+        if (dev->getCurrentSampleRate() >= 8000.0)
+            out.audioSampleRate = dev->getCurrentSampleRate();
+        if (dev->getCurrentBufferSizeSamples() >= 16)
+            out.audioBufferSize = dev->getCurrentBufferSizeSamples();
+    }
+    return out;
+}
+
+AudioDeviceStatusInfo AudioEngine::getAudioDeviceStatus() const
+{
+    AudioDeviceStatusInfo info;
+#if JUCE_ASIO
+    info.asioCompiledIn = true;
+#else
+    info.asioCompiledIn = false;
+#endif
+
+    auto& nonConstDm = const_cast<juce::AudioDeviceManager&>(deviceManager);
+    const auto& types = nonConstDm.getAvailableDeviceTypes();
+    for (auto* t : types)
+    {
+        if (t == nullptr)
+            continue;
+        info.availableDeviceTypes.add(t->getTypeName());
+        if (t->getTypeName().equalsIgnoreCase("ASIO"))
+        {
+            auto names = t->getDeviceNames();
+            if (names.isEmpty())
+            {
+                t->scanForDevices();
+                names = t->getDeviceNames();
+            }
+            info.availableAsioDevices = names;
+            info.asioDriverAvailable = !names.isEmpty();
+        }
+    }
+
+    info.currentDeviceType = deviceManager.getCurrentAudioDeviceType();
+    info.isAsioActive = info.currentDeviceType.equalsIgnoreCase("ASIO");
+
+    if (auto* dev = deviceManager.getCurrentAudioDevice())
+    {
+        info.currentDeviceName = dev->getName();
+        info.sampleRate = dev->getCurrentSampleRate();
+        info.bufferSizeSamples = dev->getCurrentBufferSizeSamples();
+        info.inputLatencySamples = dev->getInputLatencyInSamples();
+        info.outputLatencySamples = dev->getOutputLatencyInSamples();
+        info.hasHardwareControlPanel = dev->hasControlPanel();
+
+        const double sr = std::max(8000.0, info.sampleRate);
+        const double bufMs = (static_cast<double>(info.bufferSizeSamples) / sr) * 1000.0;
+        info.inputLatencyMs = (static_cast<double>(info.inputLatencySamples) / sr) * 1000.0;
+        info.outputLatencyMs = (static_cast<double>(info.outputLatencySamples) / sr) * 1000.0;
+        info.roundTripLatencyMs = info.inputLatencyMs + info.outputLatencyMs + bufMs;
+    }
+    else
+    {
+        info.currentDeviceName = "Offline / Virtual Engine";
+        info.sampleRate = currentSampleRate;
+        info.bufferSizeSamples = currentBlockSize;
+    }
+
+    return info;
+}
+
+bool AudioEngine::openAsioControlPanel(juce::String* errorMsg)
+{
+    auto* dev = deviceManager.getCurrentAudioDevice();
+    if (dev == nullptr)
+    {
+        if (errorMsg) *errorMsg = "Nijedan audio uredjaj trenutno nije aktivan.";
+        return false;
+    }
+    if (!dev->hasControlPanel())
+    {
+        if (errorMsg) *errorMsg = "Odabrani driver (" + dev->getTypeName() + ") nema hardverski ASIO Control Panel. Odaberi ASIO driver za pristup ASIO postavkama.";
+        return false;
+    }
+    if (!dev->showControlPanel())
+    {
+        if (errorMsg) *errorMsg = "ASIO Control Panel nije mogao biti otvoren za uredjaj: " + dev->getName();
+        return false;
+    }
+    return true;
+}
+
+void AudioEngine::playAudioTestTone()
+{
+    if (deviceManager.getCurrentAudioDevice() != nullptr)
+        deviceManager.playTestSound();
 }
 
 void AudioEngine::shutdownAudioDevice()
@@ -565,6 +731,84 @@ void AudioEngine::mutateMixerFast(const std::function<void(Project&)>& mutator,
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
 }
 
+void AudioEngine::mutateClipWarpFast(int trackIndex, bool isSession, int clipIndex,
+                                     const std::function<void(Clip&)>& mutator,
+                                     bool scheduleHqCache,
+                                     bool pushUndo)
+{
+    const juce::ScopedLock sl(projectLock);
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(project.tracks.size()))
+        return;
+
+    auto& track = project.tracks[static_cast<size_t>(trackIndex)];
+    Clip* clip = nullptr;
+    if (isSession)
+    {
+        if (clipIndex >= 0 && clipIndex < kNumSessionScenes && track.sessionClips[static_cast<size_t>(clipIndex)].has_value())
+            clip = &(*track.sessionClips[static_cast<size_t>(clipIndex)]);
+    }
+    else
+    {
+        if (clipIndex >= 0 && clipIndex < static_cast<int>(track.arrangementClips.size()))
+            clip = &track.arrangementClips[static_cast<size_t>(clipIndex)];
+    }
+    if (clip == nullptr || clip->type != ClipType::Audio)
+        return;
+
+    if (pushUndo)
+        history.pushSnapshot(ProjectSerializer::toJson(project));
+
+    if (mutator)
+        mutator(*clip);
+
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+
+    if (!clip->audio.isValid())
+        return;
+
+    ensureRuntimeCount(project.tracks.size());
+    auto& rt = *runtimes[static_cast<size_t>(trackIndex)];
+    uint64_t newHash = 0;
+    auto cfg = makeClipWarpConfig(*clip, track, currentWarpQuality, newHash);
+
+    if (isSession)
+    {
+        cfg.startBeat = 0.0;
+        cfg.looping = true;
+        cfg.loopLengthBeats = std::max(0.5, clip->loopLengthBeats);
+        cfg.lengthBeats = 1.0e9;
+        rt.sessionWarpPlayer.publishConfig(cfg);
+        rt.sessionPlayerHash = newHash;
+        rt.sessionPlayerClipId = clip->id;
+        if (scheduleHqCache && currentWarpQuality == StretchQualityMode::RealTime)
+            scheduleStretchCacheForSlot(static_cast<size_t>(trackIndex), true, 0, clip->id, cfg);
+    }
+    else
+    {
+        int foundSlot = -1;
+        for (int i = 0; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
+        {
+            if (rt.arrangementPlayerIds[static_cast<size_t>(i)] == clip->id)
+            {
+                foundSlot = i;
+                break;
+            }
+        }
+        if (foundSlot >= 0)
+        {
+            const auto slotIdx = static_cast<size_t>(foundSlot);
+            rt.arrangementWarpPlayers[slotIdx].publishConfig(cfg);
+            rt.arrangementPlayerHashes[slotIdx] = newHash;
+            if (scheduleHqCache && currentWarpQuality == StretchQualityMode::RealTime)
+                scheduleStretchCacheForSlot(static_cast<size_t>(trackIndex), false, foundSlot, clip->id, cfg);
+        }
+        else
+        {
+            syncWarpPlayersFromProject(currentWarpQuality);
+        }
+    }
+}
+
 void AudioEngine::resetChannelClip(int trackIndex) noexcept
 {
     if (trackIndex >= 0)
@@ -721,6 +965,92 @@ void AudioEngine::applyProjectSampleRate(double requestedSampleRate)
     }
 }
 
+namespace
+{
+struct PreservedAudioClipData
+{
+    AudioBufferData audio;
+    AnalysisSummary analysis;
+};
+
+void rehydrateRestoredAudioClips(Project& restored, const Project& previous, AudioEngine& engine)
+{
+    std::map<juce::String, PreservedAudioClipData> byId;
+    std::map<std::tuple<size_t, bool, size_t>, PreservedAudioClipData> bySlot;
+
+    for (size_t t = 0; t < previous.tracks.size(); ++t)
+    {
+        const auto& tr = previous.tracks[t];
+        for (size_t ci = 0; ci < tr.arrangementClips.size(); ++ci)
+        {
+            const auto& c = tr.arrangementClips[ci];
+            if (c.type == ClipType::Audio && c.audio.isValid())
+            {
+                if (c.id.isNotEmpty())
+                    byId[c.id] = { c.audio, c.analysisSummary };
+                bySlot[{ t, false, ci }] = { c.audio, c.analysisSummary };
+            }
+        }
+        for (size_t si = 0; si < tr.sessionClips.size(); ++si)
+        {
+            if (tr.sessionClips[si].has_value())
+            {
+                const auto& c = *tr.sessionClips[si];
+                if (c.type == ClipType::Audio && c.audio.isValid())
+                {
+                    if (c.id.isNotEmpty())
+                        byId[c.id] = { c.audio, c.analysisSummary };
+                    bySlot[{ t, true, si }] = { c.audio, c.analysisSummary };
+                }
+            }
+        }
+    }
+
+    const juce::File baseDir = restored.projectDirectory.isNotEmpty()
+        ? juce::File(restored.projectDirectory)
+        : (previous.projectDirectory.isNotEmpty() ? juce::File(previous.projectDirectory) : juce::File());
+
+    auto restoreClip = [&](Clip& c, size_t trackIdx, bool isSession, size_t clipIdx) {
+        if (c.type != ClipType::Audio)
+            return;
+        if (auto it = byId.find(c.id); c.id.isNotEmpty() && it != byId.end())
+        {
+            c.audio = it->second.audio;
+            if (c.analysisSummary.transients.empty())
+                c.analysisSummary = it->second.analysis;
+        }
+        else if (auto sit = bySlot.find({ trackIdx, isSession, clipIdx }); sit != bySlot.end())
+        {
+            c.audio = sit->second.audio;
+            if (c.analysisSummary.transients.empty())
+                c.analysisSummary = sit->second.analysis;
+        }
+        else if (!c.audio.isValid() && c.audio.sourceFilePath.isNotEmpty())
+        {
+            const auto resolved = FileUtils::resolveMediaPath(c.audio.sourceFilePath, baseDir);
+            if (resolved.existsAsFile())
+            {
+                const auto savedRel = c.audio.sourceFilePath;
+                if (engine.loadAudioFile(resolved, c.audio))
+                    c.audio.sourceFilePath = savedRel;
+            }
+        }
+        if (c.audio.isValid() && c.warpMap.empty())
+            c.initializeWarpFromAudio(restored.bpm, c.analysisSummary.transients.empty());
+    };
+
+    for (size_t t = 0; t < restored.tracks.size(); ++t)
+    {
+        auto& tr = restored.tracks[t];
+        for (size_t ci = 0; ci < tr.arrangementClips.size(); ++ci)
+            restoreClip(tr.arrangementClips[ci], t, false, ci);
+        for (size_t si = 0; si < tr.sessionClips.size(); ++si)
+            if (tr.sessionClips[si].has_value())
+                restoreClip(*tr.sessionClips[si], t, true, si);
+    }
+}
+} // namespace
+
 bool AudioEngine::undo()
 {
     const juce::ScopedLock sl(projectLock);
@@ -730,6 +1060,8 @@ bool AudioEngine::undo()
     Project restored;
     if (!ProjectSerializer::fromJson(prevJson, restored))
         return false;
+    restored.projectDirectory = project.projectDirectory;
+    rehydrateRestoredAudioClips(restored, project, *this);
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
     rebuildTempoMapFromProject();
@@ -748,6 +1080,8 @@ bool AudioEngine::redo()
     Project restored;
     if (!ProjectSerializer::fromJson(nextJson, restored))
         return false;
+    restored.projectDirectory = project.projectDirectory;
+    rehydrateRestoredAudioClips(restored, project, *this);
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
     rebuildTempoMapFromProject();
@@ -1718,7 +2052,7 @@ EngineTelemetry AudioEngine::getTelemetry() const
     t.warpLatencySamples = reportedWarpLatencyAtomic.load(std::memory_order_relaxed);
     t.mixerLatencySamples = reportedMixerLatencyAtomic.load(std::memory_order_relaxed);
     t.hqCacheActiveCount = hqCacheActiveCountAtomic.load(std::memory_order_relaxed);
-    t.hqCachePendingJobs = stretchCache.getStats().pendingJobs;
+    t.hqCachePendingJobs = stretchCache.getPendingJobsCount();
     t.cpuLoad = cpuLoadAtomic.load(std::memory_order_relaxed);
     t.anySoloActive = anySoloActiveAtomic.load(std::memory_order_relaxed);
 
@@ -1779,7 +2113,13 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChan
 void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
 {
     if (device)
-        prepareOffline(device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples());
+    {
+        const double rawSr = device->getCurrentSampleRate();
+        const int rawBs = device->getCurrentBufferSizeSamples();
+        const double safeSr = (std::isfinite(rawSr) && rawSr >= 8000.0 && rawSr <= 384000.0) ? rawSr : 48000.0;
+        const int safeBs = std::clamp(rawBs > 0 ? rawBs : 512, 32, 8192);
+        prepareOffline(safeSr, safeBs, StretchQualityMode::RealTime);
+    }
 }
 
 void AudioEngine::audioDeviceStopped()

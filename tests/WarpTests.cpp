@@ -3,6 +3,7 @@
 #include "model/ProjectSerializer.h"
 #include "services/ExportService.h"
 #include "services/PreferencesManager.h"
+#include "ui/WarpEditor.h"
 #include "warp/AudioQuantizer.h"
 #include "warp/BeatsEngine.h"
 #include "warp/ClipWarpPlayer.h"
@@ -2902,6 +2903,295 @@ void runPhase7CacheAndQualityTests()
     }
 }
 
+void runCrashRegressionAndManualBendTests()
+{
+    constexpr double kSr = 48000.0;
+
+    // 1. All 7 Warp Modes Crash-Resistance: oversized buffers (up to 8192), tiny clips, loop splits, post-flush reuse
+    {
+        auto drumLoop = std::make_shared<juce::AudioBuffer<float>>(2, static_cast<int>(kSr * 2.0));
+        drumLoop->clear();
+        for (int i = 0; i < 4; ++i)
+            addKickHit(*drumLoop, i * 24000, kSr, 0.85f);
+
+        TempoMap tm;
+        tm.setConstantBpm(140.0);
+
+        bool allFinite = true;
+        const std::array<WarpMode, 7> allModes {
+            WarpMode::Auto, WarpMode::Beats, WarpMode::Tones,
+            WarpMode::Texture, WarpMode::RePitch, WarpMode::Complex, WarpMode::ComplexPro
+        };
+        const std::array<int, 5> blockSizes { 64, 128, 480, 2048, 8192 };
+
+        for (WarpMode m : allModes)
+        {
+            ClipWarpPlayer player;
+            player.prepare(kSr, 512, StretchQualityMode::RealTime);
+
+            ClipWarpConfig cfg;
+            cfg.sourceBuffer = drumLoop;
+            cfg.sourceSampleRate = kSr;
+            cfg.warpMap.initializeLinear(drumLoop->getNumSamples(), kSr, 120.0, 0.0, true);
+            cfg.params.mode = m;
+            cfg.params.resolvedAutoMode = WarpMode::Beats;
+            cfg.params.pitchSemitones = 3.0f;
+            cfg.tempoMode = TrackTempoMode::Timestretch;
+            cfg.warpEnabled = true;
+            cfg.startBeat = 0.0;
+            cfg.lengthBeats = 16.0;
+            cfg.loopLengthBeats = 4.0;
+            cfg.looping = true;
+            cfg.sourceBpm = 120.0;
+            cfg.transientSamples = { 0, 24000, 48000, 72000 };
+            player.publishConfig(cfg);
+
+            // Render across loop boundary with odd & oversized hardware buffers (tests chunking & recursion cap)
+            double beat = 3.92;
+            for (int bs : blockSizes)
+            {
+                std::vector<float> outL(static_cast<size_t>(bs), 0.0f);
+                std::vector<float> outR(static_cast<size_t>(bs), 0.0f);
+                player.renderBlock(outL.data(), outR.data(), bs, beat, tm, false);
+                for (int i = 0; i < bs; ++i)
+                {
+                    if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                        allFinite = false;
+                }
+                beat += (static_cast<double>(bs) / kSr) * (140.0 / 60.0);
+            }
+        }
+
+        // Post-flush reuse in SpectralEngine must not throw or terminate
+        SpectralEngine reuseEng(true);
+        reuseEng.prepare(kSr, 512, 2, StretchQualityMode::RealTime);
+        reuseEng.setTimeRatio(1.35);
+        reuseEng.setPitchSemitones(-4.0);
+        std::vector<float> inL(512, 0.25f), inR(512, 0.25f);
+        std::vector<float> outL(1024, 0.0f), outR(1024, 0.0f);
+        const float* inPtrs[2] = { inL.data(), inR.data() };
+        float* outPtrs[2] = { outL.data(), outR.data() };
+        reuseEng.process(inPtrs, 512, outPtrs, 1024);
+        reuseEng.flush(outPtrs, 1024);
+        // Feed again after flush -> must auto-reset safely!
+        const int afterFlush = reuseEng.process(inPtrs, 512, outPtrs, 1024);
+        for (int i = 0; i < afterFlush; ++i)
+            if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                allFinite = false;
+
+        // 1-sample tiny clip & NaN ratio resilience
+        auto tinyClip = std::make_shared<juce::AudioBuffer<float>>(1, 1);
+        tinyClip->setSample(0, 0, 0.5f);
+        ClipWarpPlayer tinyPlayer;
+        tinyPlayer.prepare(kSr, 256, StretchQualityMode::RealTime);
+        ClipWarpConfig tinyCfg;
+        tinyCfg.sourceBuffer = tinyClip;
+        tinyCfg.sourceSampleRate = kSr;
+        tinyCfg.warpMap.initializeLinear(1, kSr, 120.0, 0.0, true);
+        tinyCfg.params.mode = WarpMode::ComplexPro;
+        tinyCfg.warpEnabled = true;
+        tinyCfg.lengthBeats = 4.0;
+        tinyCfg.loopLengthBeats = 0.0001; // extreme tiny loop length
+        tinyCfg.looping = true;
+        tinyPlayer.publishConfig(tinyCfg);
+        std::array<float, 256> tL {}, tR {};
+        tinyPlayer.renderBlock(tL.data(), tR.data(), 256, 0.0, tm, false);
+        for (int i = 0; i < 256; ++i)
+            if (!std::isfinite(tL[static_cast<size_t>(i)]) || !std::isfinite(tR[static_cast<size_t>(i)]))
+                allFinite = false;
+
+        check(allFinite,
+              "Crash-Regression: all 7 Warp Modes handle oversized buffers (up to 8192), tiny loops & post-flush reuse cleanly");
+    }
+
+    // 2. Manual Transient Creation (attack refinement), Preservation across Re-Analysis & JSON Persistence
+    {
+        juce::AudioBuffer<float> buf(2, static_cast<int>(kSr * 2.0));
+        buf.clear();
+        const int64_t exactKick = 36000; // 0.75 s
+        addKickHit(buf, static_cast<int>(exactKick), kSr, 0.9f);
+
+        // User double-clicks 6 ms late (288 samples off) -> must snap onto attack onset within <= 2 ms!
+        const int64_t refined = TransientAnalyzer::refineManualTransientSample(buf, kSr, exactKick + 288, 10.0);
+        const double errMs = std::abs(static_cast<double>(refined - exactKick)) * 1000.0 / kSr;
+
+        // Verify manual transient survives Clip::initializeWarpFromAudio & Sensitivity re-analysis
+        Clip c;
+        c.type = ClipType::Audio;
+        c.name = "ManualTransTest";
+        c.audio.buffer = std::make_shared<juce::AudioBuffer<float>>(buf);
+        c.audio.sampleRate = kSr;
+        c.initializeWarpFromAudio(120.0);
+
+        TransientCandidate manual;
+        manual.samplePosition = 60000;
+        manual.strength = 1.0f;
+        manual.userCreated = true;
+        c.analysisSummary.transients.push_back(manual);
+        c.initializeWarpFromAudio(120.0); // re-runs TransientAnalyzer
+
+        bool survivedReanalysis = false;
+        for (const auto& t : c.analysisSummary.transients)
+            if (t.userCreated && std::abs(t.samplePosition - 60000) < 32)
+                survivedReanalysis = true;
+
+        // JSON ProjectSerializer round-trip must preserve userCreated manual transients!
+        Project proj;
+        proj.title = "ManualTransPersist";
+        Track tr;
+        tr.name = "Audio 1";
+        tr.type = TrackType::Audio;
+        tr.arrangementClips.push_back(c);
+        proj.tracks.push_back(tr);
+
+        const juce::String json = ProjectSerializer::toJson(proj);
+        Project loaded;
+        juce::String err;
+        const bool okLoad = ProjectSerializer::fromJson(json, loaded, &err);
+        bool survivedJson = false;
+        if (okLoad && !loaded.tracks.empty() && !loaded.tracks[0].arrangementClips.empty())
+        {
+            for (const auto& t : loaded.tracks[0].arrangementClips[0].analysisSummary.transients)
+                if (t.userCreated && std::abs(t.samplePosition - 60000) < 32)
+                    survivedJson = true;
+        }
+
+        check(errMs <= 2.5 && survivedReanalysis && okLoad && survivedJson,
+              "Manual Transients: double-click snaps to attack onset, survives re-analysis & persists in .sluga JSON",
+              "refineErrMs=" + std::to_string(errMs));
+    }
+
+    // 3. WarpEditor Interactive Manual Transient, Direct Bend Stretch (Auto-Pin Neighbors), Fast-Drag Stress & Undo/Redo
+    {
+        AudioEngine engine(true); // enable StretchCache to stress background render + live audio together!
+        engine.prepareOffline(kSr, 256, StretchQualityMode::RealTime);
+
+        auto stereoLoop = std::make_shared<juce::AudioBuffer<float>>(2, static_cast<int>(kSr * 2.0)); // 4 beats @ 120 BPM
+        stereoLoop->clear();
+        for (int b = 0; b < 4; ++b)
+            addKickHit(*stereoLoop, b * 24000, kSr, 0.85f);
+
+        engine.mutateProject([&](Project& p) {
+            p.bpm = 120.0;
+            p.tracks.clear();
+            Track tr;
+            tr.name = "Drums Audio";
+            tr.type = TrackType::Audio;
+            tr.tempoMode = TrackTempoMode::Timestretch;
+
+            Clip clip;
+            clip.type = ClipType::Audio;
+            clip.name = "KickLoop";
+            clip.startBeat = 0.0;
+            clip.lengthBeats = 4.0;
+            clip.loopLengthBeats = 4.0;
+            clip.looping = true;
+            clip.audio.buffer = stereoLoop;
+            clip.audio.sampleRate = kSr;
+            clip.initializeWarpFromAudio(120.0);
+            tr.arrangementClips.push_back(clip);
+            p.tracks.push_back(tr);
+        }, false);
+
+        WarpEditor editor(engine);
+        editor.setSize(1100, 320);
+        editor.setTargetClip({ 0, false, 0 });
+        editor.syncFromEngine(engine.getProjectCopy(), engine.getTelemetry());
+
+        // 3a. Create a manual transient at beat 1.5 (sample 36000) where there is no kick
+        const bool createdManual = editor.createManualTransientAtSample(36000, false, true);
+        const auto afterCreate = engine.getProjectCopy();
+        const auto& c1 = afterCreate.tracks[0].arrangementClips[0];
+        size_t manualIdx = 0;
+        bool foundManual = false;
+        for (size_t i = 0; i < c1.analysisSummary.transients.size(); ++i)
+        {
+            if (c1.analysisSummary.transients[i].userCreated
+                && std::abs(c1.analysisSummary.transients[i].samplePosition - 36000) < 32)
+            {
+                foundManual = true;
+                manualIdx = i;
+                break;
+            }
+        }
+
+        // 3b. Direct Transient Bend Stretch with Auto-Pin Neighbors!
+        auto markerOpt = editor.prepareTransientForBendStretch(manualIdx, true);
+        bool bendPinnedOuterOk = false;
+        bool dragStressFinite = true;
+        if (markerOpt.has_value())
+        {
+            const size_t mIdx = *markerOpt;
+            // Rapid 120-step drag gesture + live audio rendering + mode cycling (tests zero-crash / zero-UAF!)
+            juce::AudioBuffer<float> mixBuf(2, 256);
+            float* mixPtrs[2] = { mixBuf.getWritePointer(0), mixBuf.getWritePointer(1) };
+            engine.play();
+            const std::array<WarpMode, 6> cycleModes {
+                WarpMode::Beats, WarpMode::Tones, WarpMode::Texture,
+                WarpMode::RePitch, WarpMode::Complex, WarpMode::ComplexPro
+            };
+            for (int step = 0; step < 120; ++step)
+            {
+                const double targetBeat = 1.5 + 0.25 * (static_cast<double>(step + 1) / 120.0); // 1.5 -> 1.75
+                const WarpMode modeForStep = cycleModes[static_cast<size_t>(step / 20) % cycleModes.size()];
+                engine.mutateClipWarpFast(0, false, 0, [&](Clip& c) {
+                    c.warpMap.moveMarkerBeat(mIdx, targetBeat, 0.0, false);
+                    c.warpParams.mode = modeForStep;
+                }, step == 119, false);
+
+                engine.renderBlock(nullptr, 0, mixPtrs, 2, 256, false);
+                if (!bufferAllFinite(mixBuf))
+                    dragStressFinite = false;
+            }
+            engine.stop();
+
+            const auto afterBend = engine.getProjectCopy();
+            const auto& cb = afterBend.tracks[0].arrangementClips[0];
+            // Left segment [24000..36000] stretched (1.0 -> 1.75 => ratio ~1.5x); right [36000..48000] compressed (~0.5x);
+            // Outer segments [0..24000] and [48000..96000] stayed pinned at ~1.0x!
+            const double outerLeftRatio = cb.warpMap.localTimeRatioAtSource(12000.0, 120.0);
+            const double innerLeftRatio = cb.warpMap.localTimeRatioAtSource(30000.0, 120.0);
+            const double innerRightRatio = cb.warpMap.localTimeRatioAtSource(42000.0, 120.0);
+            const double outerRightRatio = cb.warpMap.localTimeRatioAtSource(60000.0, 120.0);
+            bendPinnedOuterOk = (std::abs(outerLeftRatio - 1.0) < 0.03)
+                             && (innerLeftRatio > 1.35)
+                             && (innerRightRatio < 0.65)
+                             && (std::abs(outerRightRatio - 1.0) < 0.03);
+        }
+
+        // 3c. Undo/Redo must preserve audio clip buffer (no silent/null buffer crash after Ctrl+Z!)
+        const bool didUndo = engine.undo();
+        const auto afterUndo = engine.getProjectCopy();
+        const bool audioSurvivedUndo = didUndo
+            && !afterUndo.tracks.empty()
+            && !afterUndo.tracks[0].arrangementClips.empty()
+            && afterUndo.tracks[0].arrangementClips[0].audio.isValid();
+        const bool didRedo = engine.redo();
+        const auto afterRedo = engine.getProjectCopy();
+        const bool audioSurvivedRedo = didRedo
+            && !afterRedo.tracks.empty()
+            && !afterRedo.tracks[0].arrangementClips.empty()
+            && afterRedo.tracks[0].arrangementClips[0].audio.isValid();
+
+        // 3d. Remove manual transient cleanly
+        editor.syncFromEngine(afterRedo, engine.getTelemetry());
+        const bool removedManual = editor.removeManualTransientAtIndex(manualIdx);
+
+        check(createdManual && foundManual && markerOpt.has_value()
+                  && bendPinnedOuterOk && dragStressFinite
+                  && audioSurvivedUndo && audioSurvivedRedo && removedManual,
+              "WarpEditor Bend & Stress: manual transient, Auto-Pin Bend, 120-step live drag + mode cycling & Audio Undo/Redo",
+              "created=" + std::to_string(createdManual)
+                  + " found=" + std::to_string(foundManual)
+                  + " marker=" + std::to_string(markerOpt.has_value())
+                  + " bendPin=" + std::to_string(bendPinnedOuterOk)
+                  + " finite=" + std::to_string(dragStressFinite)
+                  + " undo=" + std::to_string(audioSurvivedUndo)
+                  + " redo=" + std::to_string(audioSurvivedRedo)
+                  + " removed=" + std::to_string(removedManual));
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -2909,7 +3199,7 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4, 5, 6 & 7) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4, 5, 6, 7 & Regression/Bend) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
@@ -2919,6 +3209,7 @@ int runWarpTests()
     runTonesAndTextureTests();
     runPhase6IntegrationTests();
     runPhase7CacheAndQualityTests();
+    runCrashRegressionAndManualBendTests();
     std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }

@@ -58,6 +58,27 @@ struct EngineTelemetry
     juce::String activeDeviceName;
 };
 
+struct AppPreferences;
+
+struct AudioDeviceStatusInfo
+{
+    bool asioCompiledIn = false;
+    bool asioDriverAvailable = false;
+    bool isAsioActive = false;
+    bool hasHardwareControlPanel = false;
+    juce::String currentDeviceType;
+    juce::String currentDeviceName;
+    juce::StringArray availableDeviceTypes;
+    juce::StringArray availableAsioDevices;
+    double sampleRate = 48000.0;
+    int bufferSizeSamples = 512;
+    int inputLatencySamples = 0;
+    int outputLatencySamples = 0;
+    double inputLatencyMs = 0.0;
+    double outputLatencyMs = 0.0;
+    double roundTripLatencyMs = 0.0;
+};
+
 class AudioEngine : public juce::AudioIODeviceCallback,
                     public juce::MidiInputCallback
 {
@@ -68,8 +89,13 @@ public:
     explicit AudioEngine(bool enableStretchCache = true);
     ~AudioEngine() override;
 
-    // Audio hardware initialization (safe to skip in headless tests)
-    juce::String initializeAudioDevice();
+    // Audio hardware & ASIO initialization (safe to skip in headless tests)
+    juce::String initializeAudioDevice(const AppPreferences* savedPrefs = nullptr);
+    juce::String applyAudioPreferences(const AppPreferences& prefs);
+    AppPreferences captureAudioPreferences(const AppPreferences& basePrefs) const;
+    AudioDeviceStatusInfo getAudioDeviceStatus() const;
+    bool openAsioControlPanel(juce::String* errorMsg = nullptr);
+    void playAudioTestTone();
     void shutdownAudioDevice();
     void prepareOffline(double sampleRate,
                         int blockSize,
@@ -99,6 +125,11 @@ public:
     void mutateMixerFast(const std::function<void(Project&)>& mutator,
                          bool routingOrSoloChanged,
                          bool pushUndo = false);
+    // Fast RT-friendly WarpMap & transient mutation for interactive dragging (skips Mixer DAG rebuild & optional HQ cache)
+    void mutateClipWarpFast(int trackIndex, bool isSession, int clipIndex,
+                            const std::function<void(Clip&)>& mutator,
+                            bool scheduleHqCache,
+                            bool pushUndo = false);
     void clearUndoHistory();
 
     // Lock-free meter clip & LUFS reset

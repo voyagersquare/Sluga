@@ -129,15 +129,21 @@ void Clip::initializeWarpFromAudio(double fallbackBpm, bool runAutoAnalysis)
     if (!audio.isValid())
         return;
 
+    if (id.isEmpty())
+        id = juce::Uuid().toString();
+
     const int64_t totalSamples = static_cast<int64_t>(audio.buffer->getNumSamples());
     const double sr = audio.sampleRate > 0.0 ? audio.sampleRate : 48000.0;
     const double safeBpm = std::clamp(fallbackBpm, kMinProjectBpm, kMaxProjectBpm);
 
     if (runAutoAnalysis)
     {
+        const auto prevTransients = analysisSummary.transients;
         TransientAnalyzerConfig cfg;
         cfg.sensitivity = warpParams.transientSensitivity;
         analysisSummary = TransientAnalyzer::analyze(*audio.buffer, sr, cfg);
+        analysisSummary.transients = TransientAnalyzer::mergeManualTransients(
+            std::move(analysisSummary.transients), prevTransients, sr);
         warpParams.resolvedAutoMode = analysisSummary.suggestedMode;
 
         const double chosenBpm = (analysisSummary.bpmConfidence >= 0.35)

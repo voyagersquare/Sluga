@@ -214,6 +214,19 @@ WarpEditor::WarpEditor(AudioEngine& engine) : audioEngine(engine)
     initCmdBtn(zoomOutBtn,         [this] { pixelsPerBeat = std::clamp(pixelsPerBeat * 0.78, 24.0, 420.0); repaint(); });
     initCmdBtn(zoomInBtn,          [this] { pixelsPerBeat = std::clamp(pixelsPerBeat * 1.28, 24.0, 420.0); repaint(); });
 
+    pinNeighborsBtn.setClickingTogglesState(true);
+    pinNeighborsBtn.setToggleState(true, juce::dontSendNotification);
+    pinNeighborsBtn.setColour(juce::TextButton::buttonOnColourId, theme::accentGreen);
+    pinNeighborsBtn.setTooltip("Automatski zakljucaj susjedne transiente pri razvlacenju (Audio Bend)");
+    pinNeighborsBtn.onClick = [this] {
+        if (onInfoStatus)
+            onInfoStatus(pinNeighborsBtn.getToggleState()
+                             ? "Pin Neighbors ON: razvlacenje transienta zakljucava lijevi i desni susjedni transient"
+                             : "Pin Neighbors OFF: razvlacenje transienta utjece na susjedne Warp markere");
+        repaint();
+    };
+    addAndMakeVisible(pinNeighborsBtn);
+
     lockBoundsBtn.setClickingTogglesState(true);
     lockBoundsBtn.setColour(juce::TextButton::buttonOnColourId, theme::accentAmber);
     lockBoundsBtn.onClick = [this] {
@@ -242,10 +255,19 @@ void WarpEditor::setTargetClip(ClipSelection selection)
 {
     target = selection;
     selectedMarkerIndex = -1;
+    selectedTransientIndex = -1;
     hoveredMarkerIndex = -1;
     hoveredTransientIndex = -1;
+    dragKind = DragKind::None;
+    dragMarkerIndex = -1;
     scrollBeats = 0.0;
     refreshControlsFromClip();
+    repaint();
+}
+
+void WarpEditor::setPinNeighborsEnabled(bool enabled)
+{
+    pinNeighborsBtn.setToggleState(enabled, juce::dontSendNotification);
     repaint();
 }
 
@@ -334,8 +356,13 @@ Clip* WarpEditor::findTargetClipMutable(Project& p, Track** outTrack) const
 
 void WarpEditor::syncFromEngine(const Project& project, const EngineTelemetry& tel)
 {
-    cachedProject = project;
     lastTelemetry = tel;
+    if (dragKind != DragKind::None)
+    {
+        repaint();
+        return;
+    }
+    cachedProject = project;
     if (findTargetClip(cachedProject) == nullptr)
         selectFirstAudioClipInProject();
     refreshControlsFromClip();
@@ -399,6 +426,7 @@ void WarpEditor::refreshControlsFromClip()
     cmdHalveBpmBtn.setEnabled(hasClip);
     cmdDoubleBpmBtn.setEnabled(hasClip);
     cmdResetWarpBtn.setEnabled(hasClip);
+    pinNeighborsBtn.setEnabled(hasClip);
     lockBoundsBtn.setEnabled(hasClip);
     undoWarpBtn.setEnabled(hasClip && clip->warpMap.canUndo());
     redoWarpBtn.setEnabled(hasClip && clip->warpMap.canRedo());
@@ -406,31 +434,45 @@ void WarpEditor::refreshControlsFromClip()
     if (hasClip)
     {
         warpToggleBtn.setToggleState(clip->warpEnabled, juce::dontSendNotification);
-        tempoModeBox.setSelectedId(static_cast<int>(tr->tempoMode) + 1, juce::dontSendNotification);
-        drumGroupBox.setSelectedId(std::clamp(tr->warpGroupId, 0, 3) + 1, juce::dontSendNotification);
 
-        // Update "Auto (...)" label to display suggested mode clearly
-        warpModeBox.changeItemText(1, "Auto (" + warpModeShortName(clip->warpParams.resolvedAutoMode) + ")");
-        int modeId = 1;
-        switch (clip->warpParams.mode)
+        if (!tempoModeBox.isPopupActive())
+            tempoModeBox.setSelectedId(static_cast<int>(tr->tempoMode) + 1, juce::dontSendNotification);
+        if (!drumGroupBox.isPopupActive())
+            drumGroupBox.setSelectedId(std::clamp(tr->warpGroupId, 0, 3) + 1, juce::dontSendNotification);
+
+        // Only update "Auto (...)" item text when it actually changed and popup is NOT open!
+        const juce::String nextAutoLabel = "Auto (" + warpModeShortName(clip->warpParams.resolvedAutoMode) + ")";
+        if (!warpModeBox.isPopupActive())
         {
-            case WarpMode::Auto:       modeId = 1; break;
-            case WarpMode::Beats:      modeId = 2; break;
-            case WarpMode::Tones:      modeId = 3; break;
-            case WarpMode::Texture:    modeId = 4; break;
-            case WarpMode::RePitch:    modeId = 5; break;
-            case WarpMode::Complex:    modeId = 6; break;
-            case WarpMode::ComplexPro: modeId = 7; break;
+            if (nextAutoLabel != lastAutoModeLabel)
+            {
+                warpModeBox.changeItemText(1, nextAutoLabel);
+                lastAutoModeLabel = nextAutoLabel;
+            }
+            int modeId = 1;
+            switch (clip->warpParams.mode)
+            {
+                case WarpMode::Auto:       modeId = 1; break;
+                case WarpMode::Beats:      modeId = 2; break;
+                case WarpMode::Tones:      modeId = 3; break;
+                case WarpMode::Texture:    modeId = 4; break;
+                case WarpMode::RePitch:    modeId = 5; break;
+                case WarpMode::Complex:    modeId = 6; break;
+                case WarpMode::ComplexPro: modeId = 7; break;
+            }
+            if (warpModeBox.getSelectedId() != modeId)
+                warpModeBox.setSelectedId(modeId, juce::dontSendNotification);
         }
-        warpModeBox.setSelectedId(modeId, juce::dontSendNotification);
 
         if (!pitchSemiSlider.isMouseButtonDown())
             pitchSemiSlider.setValue(clip->warpParams.pitchSemitones, juce::dontSendNotification);
         if (!pitchCentsSlider.isMouseButtonDown())
             pitchCentsSlider.setValue(clip->warpParams.pitchCents, juce::dontSendNotification);
 
-        beatsPreserveBox.setSelectedId(static_cast<int>(clip->warpParams.beatsPreserve) + 1, juce::dontSendNotification);
-        beatsLoopBox.setSelectedId(static_cast<int>(clip->warpParams.beatsLoopMode) + 1, juce::dontSendNotification);
+        if (!beatsPreserveBox.isPopupActive())
+            beatsPreserveBox.setSelectedId(static_cast<int>(clip->warpParams.beatsPreserve) + 1, juce::dontSendNotification);
+        if (!beatsLoopBox.isPopupActive())
+            beatsLoopBox.setSelectedId(static_cast<int>(clip->warpParams.beatsLoopMode) + 1, juce::dontSendNotification);
         if (!beatsEnvSlider.isMouseButtonDown())
             beatsEnvSlider.setValue(clip->warpParams.beatsEnvelope, juce::dontSendNotification);
         if (!tonesGrainSlider.isMouseButtonDown())
@@ -464,6 +506,7 @@ void WarpEditor::pushRealtimeScalarParams()
         return;
 
     WarpParameters wp = clip->warpParams;
+    const double srcBpm = clip->sourceBpm;
     wp.pitchSemitones = pitchSemiSlider.getValue();
     wp.pitchCents = pitchCentsSlider.getValue();
     if (beatsPreserveBox.getSelectedId() >= 1)
@@ -477,7 +520,8 @@ void WarpEditor::pushRealtimeScalarParams()
     wp.formantsPercent = static_cast<float>(proFormantsSlider.getValue());
     wp.formantEnvelope = static_cast<float>(proEnvelopeSlider.getValue());
 
-    audioEngine.updateClipWarpParametersRealtime(target.trackIndex, target.isSession, target.clipIndex, wp, clip->sourceBpm);
+    audioEngine.updateClipWarpParametersRealtime(target.trackIndex, target.isSession, target.clipIndex, wp, srcBpm);
+    cachedProject = audioEngine.getProjectCopy();
     if (onProjectChanged)
         onProjectChanged();
 }
@@ -502,6 +546,203 @@ void WarpEditor::mutateTargetClip(const std::function<void(Clip&, Track&, Projec
     repaint();
 }
 
+void WarpEditor::mutateTargetClipWarpFast(const std::function<void(Clip&)>& fn,
+                                          bool scheduleHqCache,
+                                          bool pushProjectUndo,
+                                          const juce::String& statusMsg)
+{
+    audioEngine.mutateClipWarpFast(target.trackIndex, target.isSession, target.clipIndex,
+                                   fn, scheduleHqCache, pushProjectUndo);
+    cachedProject = audioEngine.getProjectCopy();
+    if (statusMsg.isNotEmpty() && onInfoStatus)
+        onInfoStatus(statusMsg);
+    if (scheduleHqCache)
+    {
+        refreshControlsFromClip();
+        if (onProjectChanged)
+            onProjectChanged();
+    }
+    repaint();
+}
+
+bool WarpEditor::createManualTransientAtSample(int64_t approxSample,
+                                               bool refineToAttack,
+                                               bool alsoPromoteWarpMarker)
+{
+    bool created = false;
+    int promotedMarkerIdx = -1;
+    int createdTransIdx = -1;
+    int64_t finalSample = 0;
+
+    mutateTargetClipWarpFast([&](Clip& c) {
+        if (!c.audio.isValid())
+            return;
+        const int64_t totalSamples = static_cast<int64_t>(c.audio.buffer->getNumSamples());
+        if (totalSamples <= 1)
+            return;
+
+        const double sr = c.audio.sampleRate > 0.0 ? c.audio.sampleRate : 48000.0;
+        const int64_t clamped = std::clamp<int64_t>(approxSample, 0, totalSamples - 1);
+        finalSample = refineToAttack
+            ? TransientAnalyzer::refineManualTransientSample(*c.audio.buffer, sr, clamped, 10.0)
+            : clamped;
+
+        const int64_t dedupTol = std::max<int64_t>(8, static_cast<int64_t>(std::llround(sr * 0.003)));
+        auto& trs = c.analysisSummary.transients;
+
+        // If an auto-detected transient is already within 3 ms, upgrade it to a manual transient
+        bool mergedExisting = false;
+        for (size_t i = 0; i < trs.size(); ++i)
+        {
+            if (std::abs(trs[i].samplePosition - finalSample) <= dedupTol)
+            {
+                trs[i].samplePosition = finalSample;
+                trs[i].strength = 1.0f;
+                trs[i].userCreated = true;
+                createdTransIdx = static_cast<int>(i);
+                mergedExisting = true;
+                break;
+            }
+        }
+        if (!mergedExisting)
+        {
+            trs.push_back({ finalSample, 1.0f, true });
+            std::sort(trs.begin(), trs.end(), [](const TransientCandidate& a, const TransientCandidate& b) {
+                if (a.samplePosition != b.samplePosition)
+                    return a.samplePosition < b.samplePosition;
+                return a.userCreated && !b.userCreated;
+            });
+            for (size_t i = 0; i < trs.size(); ++i)
+            {
+                if (trs[i].samplePosition == finalSample && trs[i].userCreated)
+                {
+                    createdTransIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+
+        if (alsoPromoteWarpMarker)
+        {
+            const int64_t markerTol = std::max<int64_t>(16, static_cast<int64_t>(std::llround(sr * 0.004)));
+            if (auto mRes = c.warpMap.ensureMarkerAtSource(finalSample, markerTol, true))
+                promotedMarkerIdx = static_cast<int>(*mRes);
+        }
+
+        created = true;
+    }, true, true, {});
+
+    if (created)
+    {
+        selectedTransientIndex = createdTransIdx;
+        if (promotedMarkerIdx >= 0)
+            selectedMarkerIndex = promotedMarkerIdx;
+        if (onInfoStatus)
+        {
+            onInfoStatus(refineToAttack
+                             ? "Dodan rucni transient (poravnat na napad) i Warp marker — povuci za razvlacenje"
+                             : "Dodan rucni transient na tocnoj poziciji (Shift) i Warp marker");
+        }
+    }
+    return created;
+}
+
+bool WarpEditor::removeManualTransientAtIndex(size_t transientIndex)
+{
+    bool removed = false;
+    mutateTargetClipWarpFast([&](Clip& c) {
+        auto& trs = c.analysisSummary.transients;
+        if (transientIndex >= trs.size())
+            return;
+        const int64_t samplePos = trs[transientIndex].samplePosition;
+        const double sr = c.audio.sampleRate > 0.0 ? c.audio.sampleRate : 48000.0;
+        const int64_t tol = std::max<int64_t>(16, static_cast<int64_t>(std::llround(sr * 0.004)));
+
+        trs.erase(trs.begin() + static_cast<std::ptrdiff_t>(transientIndex));
+        if (auto mIdx = c.warpMap.findNearestMarkerBySource(samplePos, tol))
+            c.warpMap.removeMarker(*mIdx, true);
+        removed = true;
+    }, true, true, {});
+
+    if (removed)
+    {
+        selectedTransientIndex = -1;
+        selectedMarkerIndex = -1;
+        if (onInfoStatus)
+            onInfoStatus("Obrisan rucni transient");
+    }
+    return removed;
+}
+
+std::optional<size_t> WarpEditor::prepareTransientForBendStretch(size_t transientIndex, bool pinNeighbors)
+{
+    std::optional<size_t> targetMarkerIdx;
+
+    mutateTargetClipWarpFast([&](Clip& c) {
+        if (!c.audio.isValid() || transientIndex >= c.analysisSummary.transients.size())
+            return;
+
+        const double sr = c.audio.sampleRate > 0.0 ? c.audio.sampleRate : 48000.0;
+        const int64_t totalSamples = static_cast<int64_t>(c.audio.buffer->getNumSamples());
+        const int64_t grabSample = std::clamp<int64_t>(
+            c.analysisSummary.transients[transientIndex].samplePosition, 0, std::max<int64_t>(0, totalSamples - 1));
+        const int64_t mergeTol = std::max<int64_t>(16, static_cast<int64_t>(std::llround(sr * 0.004)));
+        const int64_t minNeighborGap = std::max<int64_t>(64, static_cast<int64_t>(std::llround(sr * 0.012)));
+
+        // Single undo point covering neighbor pinning + transient promotion + the entire drag gesture
+        c.warpMap.beginDragEdit();
+
+        if (pinNeighbors)
+        {
+            // Find closest transient strictly left & strictly right of grabSample (outside 12 ms gap)
+            int64_t leftNeighbor = -1;
+            int64_t rightNeighbor = -1;
+            for (const auto& t : c.analysisSummary.transients)
+            {
+                if (t.samplePosition < grabSample - minNeighborGap)
+                {
+                    if (leftNeighbor < 0 || t.samplePosition > leftNeighbor)
+                        leftNeighbor = t.samplePosition;
+                }
+                else if (t.samplePosition > grabSample + minNeighborGap)
+                {
+                    if (rightNeighbor < 0 || t.samplePosition < rightNeighbor)
+                        rightNeighbor = t.samplePosition;
+                }
+            }
+
+            if (leftNeighbor > 0)
+                c.warpMap.ensureMarkerAtSource(leftNeighbor, mergeTol, false);
+            if (rightNeighbor > 0 && rightNeighbor < totalSamples)
+                c.warpMap.ensureMarkerAtSource(rightNeighbor, mergeTol, false);
+        }
+
+        // Promote the grabbed transient itself into a Warp Marker and return its final sorted index
+        targetMarkerIdx = c.warpMap.ensureMarkerAtSource(grabSample, mergeTol, false);
+    }, false, true, {});
+
+    return targetMarkerIdx;
+}
+
+void WarpEditor::actionClearManualTransients()
+{
+    int removedCount = 0;
+    mutateTargetClipWarpFast([&removedCount](Clip& c) {
+        auto& trs = c.analysisSummary.transients;
+        const size_t before = trs.size();
+        trs.erase(std::remove_if(trs.begin(), trs.end(),
+                                 [](const TransientCandidate& t) { return t.userCreated; }),
+                  trs.end());
+        removedCount = static_cast<int>(before - trs.size());
+    }, true, true, {});
+
+    selectedTransientIndex = -1;
+    if (onInfoStatus)
+        onInfoStatus(removedCount > 0
+                         ? ("Obrisano rucnih transienata: " + juce::String(removedCount))
+                         : "Nema rucno dodanih transienata za brisanje");
+}
+
 void WarpEditor::runTransientReanalysis()
 {
     const float sens = static_cast<float>(sensitivitySlider.getValue());
@@ -509,12 +750,15 @@ void WarpEditor::runTransientReanalysis()
         c.warpParams.transientSensitivity = sens;
         if (c.audio.isValid())
         {
+            const auto prevTransients = c.analysisSummary.transients;
             TransientAnalyzerConfig cfg;
             cfg.sensitivity = sens;
             c.analysisSummary = TransientAnalyzer::analyze(*c.audio.buffer, c.audio.sampleRate, cfg);
+            c.analysisSummary.transients = TransientAnalyzer::mergeManualTransients(
+                std::move(c.analysisSummary.transients), prevTransients, c.audio.sampleRate);
             c.warpParams.resolvedAutoMode = c.analysisSummary.suggestedMode;
         }
-    }, false, "Re-analyzed transients (Sensitivity " + juce::String(static_cast<int>(sens)) + "%)");
+    }, false, "Re-analyzed transients (Sensitivity " + juce::String(static_cast<int>(sens)) + "%, rucni transienti sacuvani)");
 }
 
 void WarpEditor::actionAutoWarp(double bpmMultiplier)
@@ -555,9 +799,12 @@ void WarpEditor::actionAutoWarp(double bpmMultiplier)
                     c.warpMap.areBoundsLocked());
                 for (size_t i = 0; i < groupClips.size() && i < maps.size(); ++i)
                 {
+                    const auto prevTr = groupClips[i]->analysisSummary.transients;
                     groupClips[i]->analysisSummary = groupSummary;
+                    groupClips[i]->analysisSummary.transients = TransientAnalyzer::mergeManualTransients(
+                        std::move(groupClips[i]->analysisSummary.transients), prevTr, groupClips[i]->audio.sampleRate);
                     groupClips[i]->warpParams.resolvedAutoMode = groupSummary.suggestedMode;
-                    groupClips[i]->sourceBpm = groupSummary.estimatedBpm * bpmMultiplier;
+                    groupClips[i]->sourceBpm = std::clamp(groupSummary.estimatedBpm * bpmMultiplier, kMinProjectBpm, kMaxProjectBpm);
                     groupClips[i]->warpMap = maps[i];
                 }
                 summaryMsg = "Auto-Warped Drum Group " + juce::String(tr.warpGroupId)
@@ -567,7 +814,10 @@ void WarpEditor::actionAutoWarp(double bpmMultiplier)
             }
         }
 
+        const auto prevTransients = c.analysisSummary.transients;
         c.analysisSummary = TransientAnalyzer::analyze(*c.audio.buffer, c.audio.sampleRate, cfg);
+        c.analysisSummary.transients = TransientAnalyzer::mergeManualTransients(
+            std::move(c.analysisSummary.transients), prevTransients, c.audio.sampleRate);
         c.warpParams.resolvedAutoMode = c.analysisSummary.suggestedMode;
         const double chosenBpm = std::clamp(c.analysisSummary.estimatedBpm * bpmMultiplier, kMinProjectBpm, kMaxProjectBpm);
         c.sourceBpm = chosenBpm;
@@ -637,7 +887,10 @@ void WarpEditor::actionQuantize()
                     buffers, c.audio.sampleRate, cfg, &opts, maps, c.sourceBpm, c.warpMap.areBoundsLocked());
                 for (size_t i = 0; i < groupClips.size() && i < maps.size(); ++i)
                 {
+                    const auto prevTr = groupClips[i]->analysisSummary.transients;
                     groupClips[i]->analysisSummary = summary;
+                    groupClips[i]->analysisSummary.transients = TransientAnalyzer::mergeManualTransients(
+                        std::move(groupClips[i]->analysisSummary.transients), prevTr, groupClips[i]->audio.sampleRate);
                     groupClips[i]->warpMap = maps[i];
                 }
                 msg = "Phase-locked Audio Quantize applied to Drum Group " + juce::String(tr.warpGroupId)
@@ -712,21 +965,31 @@ void WarpEditor::actionRedoWarp()
 
 double WarpEditor::xToBeat(int x) const noexcept
 {
-    return scrollBeats + static_cast<double>(x - (waveformRect.getX() + kCanvasLeftPad)) / pixelsPerBeat;
+    const double ppb = std::max(1.0, pixelsPerBeat);
+    return scrollBeats + static_cast<double>(x - (waveformRect.getX() + kCanvasLeftPad)) / ppb;
 }
 
 int WarpEditor::beatToX(double beat) const noexcept
 {
-    return waveformRect.getX() + kCanvasLeftPad + static_cast<int>(std::llround((beat - scrollBeats) * pixelsPerBeat));
+    if (!std::isfinite(beat))
+        return waveformRect.getX() + kCanvasLeftPad;
+    const double raw = (beat - scrollBeats) * pixelsPerBeat;
+    const double clamped = std::clamp(raw, -100000.0, 100000.0);
+    return waveformRect.getX() + kCanvasLeftPad + static_cast<int>(std::llround(clamped));
 }
 
 std::optional<size_t> WarpEditor::hitTestRealMarker(int x, int y) const noexcept
 {
     const Clip* clip = findTargetClip(cachedProject);
-    if (clip == nullptr || !rulerRect.expanded(0, 8).contains(x, y))
+    if (clip == nullptr)
         return std::nullopt;
 
-    int bestDist = 11;
+    const bool inRuler = rulerRect.expanded(0, 8).contains(x, y);
+    const bool inWave = waveformRect.contains(x, y);
+    if (!inRuler && !inWave)
+        return std::nullopt;
+
+    int bestDist = inRuler ? 11 : 6;
     std::optional<size_t> best;
     const auto& markers = clip->warpMap.getMarkers();
     for (size_t i = 0; i < markers.size(); ++i)
@@ -745,10 +1008,15 @@ std::optional<size_t> WarpEditor::hitTestRealMarker(int x, int y) const noexcept
 std::optional<size_t> WarpEditor::hitTestTransient(int x, int y) const noexcept
 {
     const Clip* clip = findTargetClip(cachedProject);
-    if (clip == nullptr || !rulerRect.expanded(0, 14).contains(x, y))
+    if (clip == nullptr)
         return std::nullopt;
 
-    int bestDist = 8;
+    const bool inRuler = rulerRect.expanded(0, 10).contains(x, y);
+    const bool inWave = waveformRect.contains(x, y);
+    if (!inRuler && !inWave)
+        return std::nullopt;
+
+    int bestDist = inRuler ? 9 : 7;
     std::optional<size_t> best;
     const auto& transients = clip->analysisSummary.transients;
     for (size_t i = 0; i < transients.size(); ++i)
@@ -848,12 +1116,13 @@ void WarpEditor::resized()
     redoWarpBtn.setBounds(tb.removeFromRight(42)); tb.removeFromRight(3);
     undoWarpBtn.setBounds(tb.removeFromRight(42)); tb.removeFromRight(6);
     snapToggleBtn.setBounds(tb.removeFromRight(42)); tb.removeFromRight(3);
-    lockBoundsBtn.setBounds(tb.removeFromRight(42)); tb.removeFromRight(6);
+    lockBoundsBtn.setBounds(tb.removeFromRight(42)); tb.removeFromRight(3);
+    pinNeighborsBtn.setBounds(tb.removeFromRight(36)); tb.removeFromRight(6);
     cmdResetWarpBtn.setBounds(tb.removeFromRight(46)); tb.removeFromRight(3);
     cmdDoubleBpmBtn.setBounds(tb.removeFromRight(52)); tb.removeFromRight(3);
     cmdHalveBpmBtn.setBounds(tb.removeFromRight(52)); tb.removeFromRight(3);
     cmdSet111Btn.setBounds(tb.removeFromRight(62)); tb.removeFromRight(3);
-    cmdWarpFromHereBtn.setBounds(tb.removeFromRight(98));
+    cmdWarpFromHereBtn.setBounds(tb.removeFromRight(94));
 
     findAudioClipBtn.setBounds(waveformRect.withSizeKeepingCentre(168, 28));
 }
@@ -920,8 +1189,9 @@ void WarpEditor::paint(juce::Graphics& g)
         g.setColour(clipCached ? theme::accentGreen : theme::textMuted);
         g.setFont(juce::Font(juce::FontOptions(9.5f)));
         const juce::String latText = (lastTelemetry.warpLatencySamples > 0)
-            ? (cacheBadge + "  |  PDC: " + juce::String(lastTelemetry.warpLatencySamples) + " smp  |  Shift+Drag: slide")
-            : (cacheBadge + "  |  Dbl-Click trans: add  |  Shift+Drag: slide");
+            ? (cacheBadge + "  |  PDC: " + juce::String(lastTelemetry.warpLatencySamples)
+               + " smp  |  Dbl-Click: transient  |  Drag: bend")
+            : (cacheBadge + "  |  Dbl-Click wave: transient  |  Drag trans: bend");
         g.drawFittedText(latText, hintRect, juce::Justification::topLeft, 2);
     }
 
@@ -936,13 +1206,23 @@ void WarpEditor::paint(juce::Graphics& g)
                                           toolbarRect.getHeight());
     if (hasClip)
     {
+        int manualCount = 0;
+        for (const auto& t : clip->analysisSummary.transients)
+        {
+            if (t.userCreated)
+                ++manualCount;
+        }
+
         g.setColour(clip->colour);
         g.fillRoundedRectangle(static_cast<float>(titleRect.getX()), static_cast<float>(titleRect.getY() + 6), 4.0f, 16.0f, 2.0f);
         g.setColour(theme::textPrimary);
         g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
-        const juce::String hdr = clip->name + "   [" + tr->name + "  •  "
-                               + juce::String(static_cast<int>(clip->audio.sampleRate)) + " Hz  •  "
-                               + juce::String(clip->warpMap.size()) + " markers]";
+        juce::String hdr = clip->name + "   [" + tr->name + "  |  "
+                         + juce::String(static_cast<int>(clip->audio.sampleRate)) + " Hz  |  "
+                         + juce::String(clip->warpMap.size()) + " markers";
+        if (manualCount > 0)
+            hdr += "  |  " + juce::String(manualCount) + " manual trans";
+        hdr += "]";
         g.drawText(hdr, titleRect.withTrimmedLeft(10), juce::Justification::centredLeft, true);
     }
     else
@@ -961,12 +1241,15 @@ void WarpEditor::paint(juce::Graphics& g)
     g.setColour(theme::bgDarkest);
     g.fillRect(waveformRect);
 
-    if (!hasClip)
+    if (!hasClip || waveformRect.getWidth() <= 4 || waveformRect.getHeight() <= 4)
     {
-        g.setColour(theme::textSecondary);
-        g.setFont(juce::Font(juce::FontOptions(12.0f)));
-        g.drawText("Double-click an Audio clip in Arrangement/Session or import WAV/FLAC/MP3 to warp & quantize.",
-                   waveformRect.translated(0, -28), juce::Justification::centred, true);
+        if (!hasClip)
+        {
+            g.setColour(theme::textSecondary);
+            g.setFont(juce::Font(juce::FontOptions(12.0f)));
+            g.drawText("Double-click an Audio clip in Arrangement/Session or import WAV/FLAC/MP3 to warp & quantize.",
+                       waveformRect.translated(0, -28), juce::Justification::centred, true);
+        }
         return;
     }
 
@@ -977,11 +1260,10 @@ void WarpEditor::paint(juce::Graphics& g)
     g.reduceClipRegion(rulerRect.getUnion(waveformRect));
 
     const double visStartBeat = std::max(0.0, scrollBeats);
-    const double visEndBeat = scrollBeats + static_cast<double>(waveformRect.getWidth()) / pixelsPerBeat;
+    const double visEndBeat = scrollBeats + static_cast<double>(waveformRect.getWidth()) / std::max(1.0, pixelsPerBeat);
     const double gridDiv = getSelectedGridBeats();
     const int numDenom = std::max(1, cachedProject.timeSigNumerator);
 
-    // Draw subdivision grid
     if (gridDiv > 0.05 && gridDiv * pixelsPerBeat >= 6.0)
     {
         const int firstSub = static_cast<int>(std::floor(visStartBeat / gridDiv));
@@ -1015,112 +1297,180 @@ void WarpEditor::paint(juce::Graphics& g)
     }
 
     // -------------------------------------------------------------------------
-    // Segment Stretch Ratio Shading (subtle cool/warm feedback between markers)
+    // Segment Stretch Ratio Shading + Ratio Badges between Warp Markers
     // -------------------------------------------------------------------------
     const auto& markers = clip->warpMap.getMarkers();
+    const int wfLeft = waveformRect.getX();
+    const int wfRight = waveformRect.getRight();
     for (size_t i = 0; i + 1 < markers.size(); ++i)
     {
-        const int x0 = std::clamp(beatToX(markers[i].beatPosition), waveformRect.getX(), waveformRect.getRight());
-        const int x1 = std::clamp(beatToX(markers[i + 1].beatPosition), waveformRect.getX(), waveformRect.getRight());
+        const int x0 = std::clamp(beatToX(markers[i].beatPosition), wfLeft, wfRight);
+        const int x1 = std::clamp(beatToX(markers[i + 1].beatPosition), wfLeft, wfRight);
         if (x1 <= x0) continue;
 
         const double midSrc = 0.5 * static_cast<double>(markers[i].sourceSample + markers[i + 1].sourceSample);
         const double ratio = clip->warpMap.localTimeRatioAtSource(midSrc, cachedProject.bpm);
-        if (std::abs(ratio - 1.0) > 0.04)
+        if (std::isfinite(ratio) && std::abs(ratio - 1.0) > 0.03)
         {
-            const float intensity = static_cast<float>(std::clamp(std::abs(ratio - 1.0) * 0.14, 0.03, 0.14));
-            g.setColour(ratio > 1.0 ? theme::accentCyan.withAlpha(intensity)
-                                    : theme::accentAmber.withAlpha(intensity));
+            const float intensity = static_cast<float>(std::clamp(std::abs(ratio - 1.0) * 0.16, 0.04, 0.18));
+            const juce::Colour tint = (ratio > 1.0) ? theme::accentCyan : theme::accentAmber;
+            g.setColour(tint.withAlpha(intensity));
             g.fillRect(x0, waveformRect.getY(), x1 - x0, waveformRect.getHeight());
+
+            // Show compact ratio badge when segment is wide enough
+            if (x1 - x0 >= 44)
+            {
+                const juce::String ratioStr = juce::String(ratio, 2) + "x";
+                auto badgeRect = juce::Rectangle<int>((x0 + x1) / 2 - 20, waveformRect.getY() + 4, 40, 14);
+                g.setColour(theme::bgDarkest.withAlpha(0.76f));
+                g.fillRoundedRectangle(badgeRect.toFloat(), 3.0f);
+                g.setColour(tint.withAlpha(0.92f));
+                g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+                g.drawText(ratioStr, badgeRect, juce::Justification::centred, false);
+            }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Warped High-Resolution Stereo Waveform (mapped through WarpMap::beatToSource)
+    // Warped High-Resolution Stereo Waveform (bounds-checked & NaN-safe)
     // -------------------------------------------------------------------------
     {
         const auto& buf = *clip->audio.buffer;
         const int srcLen = buf.getNumSamples();
         const int srcCh = buf.getNumChannels();
-        const float centerY = static_cast<float>(waveformRect.getCentreY());
-        const float halfH = static_cast<float>(waveformRect.getHeight()) * 0.44f;
-
-        // Center zero-axis
-        g.setColour(theme::borderSubtle.withAlpha(0.7f));
-        g.fillRect(waveformRect.getX(), waveformRect.getCentreY(), waveformRect.getWidth(), 1);
-
-        const juce::Colour waveFill = clip->colour.withAlpha(0.68f);
-        const juce::Colour waveCore = clip->colour.brighter(0.35f).withAlpha(0.92f);
-
-        const int wStart = waveformRect.getX();
-        const int wEnd = waveformRect.getRight();
-        const float* ch0 = buf.getReadPointer(0);
-        const float* ch1 = (srcCh > 1) ? buf.getReadPointer(1) : ch0;
-
-        for (int px = wStart; px < wEnd; ++px)
+        if (srcLen > 0 && srcCh > 0)
         {
-            const double b0 = xToBeat(px);
-            const double b1 = xToBeat(px + 1);
-            if (b1 < 0.0) continue;
+            const float centerY = static_cast<float>(waveformRect.getCentreY());
+            const float halfH = static_cast<float>(waveformRect.getHeight()) * 0.44f;
 
-            const double s0d = clip->warpMap.beatToSource(b0);
-            const double s1d = clip->warpMap.beatToSource(b1);
-            if (s1d < 0.0 || s0d >= static_cast<double>(srcLen))
-                continue;
+            // Center zero-axis
+            g.setColour(theme::borderSubtle.withAlpha(0.7f));
+            g.fillRect(waveformRect.getX(), waveformRect.getCentreY(), waveformRect.getWidth(), 1);
 
-            const int i0 = std::clamp(static_cast<int>(std::floor(s0d)), 0, srcLen - 1);
-            const int i1 = std::clamp(static_cast<int>(std::ceil(s1d)), i0 + 1, srcLen);
-            const int stride = std::max(1, (i1 - i0) / 32);
+            const juce::Colour waveFill = clip->colour.withAlpha(0.68f);
+            const juce::Colour waveCore = clip->colour.brighter(0.35f).withAlpha(0.92f);
 
-            float minV = 0.0f;
-            float maxV = 0.0f;
-            for (int i = i0; i < i1; i += stride)
+            const int wStart = waveformRect.getX();
+            const int wEnd = waveformRect.getRight();
+            const float* ch0 = buf.getReadPointer(0);
+            const float* ch1 = (srcCh > 1) ? buf.getReadPointer(1) : ch0;
+
+            for (int px = wStart; px < wEnd; ++px)
             {
-                const float v = 0.5f * (ch0[i] + ch1[i]);
-                minV = std::min(minV, v);
-                maxV = std::max(maxV, v);
-            }
+                const double b0 = xToBeat(px);
+                const double b1 = xToBeat(px + 1);
+                if (!std::isfinite(b0) || !std::isfinite(b1) || b1 < 0.0)
+                    continue;
 
-            const float yTop = centerY - maxV * halfH;
-            const float yBot = centerY - minV * halfH;
-            const float barH = std::max(1.2f, yBot - yTop);
-            g.setColour(waveFill);
-            g.fillRect(static_cast<float>(px), yTop, 1.0f, barH);
-            if (barH > 4.0f)
-            {
-                g.setColour(waveCore);
-                g.fillRect(static_cast<float>(px), centerY - maxV * halfH * 0.62f, 1.0f,
-                           std::max(1.0f, (maxV - minV) * halfH * 0.62f));
+                const double s0d = clip->warpMap.beatToSource(b0);
+                const double s1d = clip->warpMap.beatToSource(b1);
+                if (!std::isfinite(s0d) || !std::isfinite(s1d))
+                    continue;
+
+                const double sMinD = std::min(s0d, s1d);
+                const double sMaxD = std::max(s0d, s1d);
+                if (sMaxD < 0.0 || sMinD >= static_cast<double>(srcLen))
+                    continue;
+
+                const double clampedLo = std::clamp(std::floor(sMinD), 0.0, static_cast<double>(srcLen - 1));
+                const double clampedHi = std::clamp(std::ceil(sMaxD), clampedLo + 1.0, static_cast<double>(srcLen));
+                const int i0 = static_cast<int>(clampedLo);
+                const int i1 = std::min(srcLen, std::max(i0 + 1, static_cast<int>(clampedHi)));
+                const int stride = std::max(1, (i1 - i0) / 32);
+
+                float minV = 0.0f;
+                float maxV = 0.0f;
+                for (int i = i0; i < i1; i += stride)
+                {
+                    float v = 0.5f * (ch0[i] + ch1[i]);
+                    if (!std::isfinite(v))
+                        v = 0.0f;
+                    v = std::clamp(v, -1.5f, 1.5f);
+                    minV = std::min(minV, v);
+                    maxV = std::max(maxV, v);
+                }
+
+                const float yTop = centerY - maxV * halfH;
+                const float yBot = centerY - minV * halfH;
+                const float barH = std::max(1.2f, yBot - yTop);
+                g.setColour(waveFill);
+                g.fillRect(static_cast<float>(px), yTop, 1.0f, barH);
+                if (barH > 4.0f)
+                {
+                    g.setColour(waveCore);
+                    g.fillRect(static_cast<float>(px), centerY - maxV * halfH * 0.62f, 1.0f,
+                               std::max(1.0f, (maxV - minV) * halfH * 0.62f));
+                }
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Temporary Transient Markers (double-click to promote to real Warp Marker)
+    // Transients (Auto = subtle gray ticks; Manual = bright cyan diamond bend guides)
+    // Drag ANY transient directly to stretch (Audio Bend workflow)!
     // -------------------------------------------------------------------------
     const auto& transients = clip->analysisSummary.transients;
     for (size_t i = 0; i < transients.size(); ++i)
     {
-        const double b = clip->warpMap.sourceToBeat(static_cast<double>(transients[i].samplePosition));
+        const auto& t = transients[i];
+        const double b = clip->warpMap.sourceToBeat(static_cast<double>(t.samplePosition));
         const int tx = beatToX(b);
-        if (tx < waveformRect.getX() - 4 || tx > waveformRect.getRight() + 4)
+        if (tx < waveformRect.getX() - 6 || tx > waveformRect.getRight() + 6)
             continue;
 
         const bool isHov = (static_cast<int>(i) == hoveredTransientIndex);
-        g.setColour(isHov ? theme::accentCyan.withAlpha(0.65f) : theme::textMuted.withAlpha(0.26f));
-        g.drawVerticalLine(tx, static_cast<float>(waveformRect.getY()), static_cast<float>(waveformRect.getBottom()));
-
-        // Subtle diamond / pseudo-marker tick on ruler bottom
-        juce::Path tick;
+        const bool isSel = (static_cast<int>(i) == selectedTransientIndex);
         const float fx = static_cast<float>(tx);
-        const float fy = static_cast<float>(rulerRect.getBottom() - 2);
-        tick.addTriangle(fx - 4.0f, fy - 7.0f, fx + 4.0f, fy - 7.0f, fx, fy);
-        g.setColour(isHov ? theme::accentCyan : theme::textSecondary.withAlpha(0.55f));
-        g.fillPath(tick);
+
+        if (t.userCreated)
+        {
+            // Manual transient: crisp cyan vertical bend guide + diamond handle in ruler
+            const juce::Colour col = isSel ? theme::textPrimary
+                                           : (isHov ? theme::accentCyan.brighter(0.25f) : theme::accentCyan);
+            g.setColour(col.withAlpha(isHov || isSel ? 0.85f : 0.55f));
+            g.drawVerticalLine(tx, static_cast<float>(waveformRect.getY()), static_cast<float>(waveformRect.getBottom()));
+
+            const float cy = static_cast<float>(rulerRect.getBottom() - 6);
+            juce::Path diamond;
+            diamond.startNewSubPath(fx, cy - 5.0f);
+            diamond.lineTo(fx + 4.5f, cy);
+            diamond.lineTo(fx, cy + 5.0f);
+            diamond.lineTo(fx - 4.5f, cy);
+            diamond.closeSubPath();
+            g.setColour(col);
+            g.fillPath(diamond);
+            g.setColour(theme::bgDarkest);
+            g.strokePath(diamond, juce::PathStrokeType(1.0f));
+
+            // Bottom waveform cyan diamond remains visible even when a Warp Marker flag sits above
+            const float by = static_cast<float>(waveformRect.getBottom() - 7);
+            juce::Path botDiamond;
+            botDiamond.startNewSubPath(fx, by - 4.5f);
+            botDiamond.lineTo(fx + 4.5f, by);
+            botDiamond.lineTo(fx, by + 4.5f);
+            botDiamond.lineTo(fx - 4.5f, by);
+            botDiamond.closeSubPath();
+            g.setColour(col);
+            g.fillPath(botDiamond);
+            g.setColour(theme::bgDarkest);
+            g.strokePath(botDiamond, juce::PathStrokeType(1.0f));
+        }
+        else
+        {
+            // Auto-detected transient: subtle bend guide + triangle tick on ruler bottom
+            g.setColour(isHov || isSel ? theme::accentCyan.withAlpha(0.75f) : theme::textMuted.withAlpha(0.28f));
+            g.drawVerticalLine(tx, static_cast<float>(waveformRect.getY()), static_cast<float>(waveformRect.getBottom()));
+
+            juce::Path tick;
+            const float fy = static_cast<float>(rulerRect.getBottom() - 2);
+            tick.addTriangle(fx - 4.0f, fy - 7.0f, fx + 4.0f, fy - 7.0f, fx, fy);
+            g.setColour(isHov || isSel ? theme::accentCyan : theme::textSecondary.withAlpha(0.55f));
+            g.fillPath(tick);
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Real Warp Markers (amber flags, locked indicator, selected highlight)
+    // Real Warp Markers (amber flags, locked cyan indicator, selected highlight)
     // -------------------------------------------------------------------------
     for (size_t i = 0; i < markers.size(); ++i)
     {
@@ -1135,8 +1485,19 @@ void WarpEditor::paint(juce::Graphics& g)
                                        : (m.locked ? theme::accentCyan : theme::accentAmber);
 
         // Vertical marker stem across waveform
-        g.setColour(col.withAlpha(isSel ? 0.95f : 0.78f));
-        g.fillRect(mx, rulerRect.getBottom(), isSel ? 2 : 1, waveformRect.getHeight());
+        g.setColour(col.withAlpha(isSel || isHov ? 0.95f : 0.78f));
+        g.fillRect(mx, rulerRect.getBottom(), (isSel || isHov) ? 2 : 1, waveformRect.getHeight());
+
+        // Mid-waveform bend grip handle when hovered or selected
+        if (isSel || isHov)
+        {
+            const float gripY = static_cast<float>(waveformRect.getCentreY());
+            g.setColour(col);
+            g.fillRoundedRectangle(static_cast<float>(mx) - 4.0f, gripY - 7.0f, 9.0f, 14.0f, 2.5f);
+            g.setColour(theme::bgDarkest);
+            g.fillRect(mx - 1, static_cast<int>(gripY) - 3, 1, 6);
+            g.fillRect(mx + 2, static_cast<int>(gripY) - 3, 1, 6);
+        }
 
         // Top marker flag inside ruler
         juce::Path flag;
@@ -1162,6 +1523,48 @@ void WarpEditor::paint(juce::Graphics& g)
     }
 
     // -------------------------------------------------------------------------
+    // Live Floating Bend / Stretch Readout Tooltip while Dragging
+    // -------------------------------------------------------------------------
+    if ((dragKind == DragKind::MoveMarkerBeat || dragKind == DragKind::SlideMarkerSource)
+        && dragMarkerIndex >= 0
+        && static_cast<size_t>(dragMarkerIndex) < markers.size())
+    {
+        const size_t idx = static_cast<size_t>(dragMarkerIndex);
+        const auto& m = markers[idx];
+        const int mx = beatToX(m.beatPosition);
+
+        juce::String tip = (dragKind == DragKind::SlideMarkerSource ? "Slide  " : "Bend  ")
+                         + juce::String(m.beatPosition, 2) + " b";
+        if (idx > 0)
+        {
+            const double leftMid = 0.5 * static_cast<double>(markers[idx - 1].sourceSample + m.sourceSample);
+            const double lRatio = clip->warpMap.localTimeRatioAtSource(leftMid, cachedProject.bpm);
+            if (std::isfinite(lRatio))
+                tip += "  | L " + juce::String(lRatio, 2) + "x";
+        }
+        if (idx + 1 < markers.size())
+        {
+            const double rightMid = 0.5 * static_cast<double>(m.sourceSample + markers[idx + 1].sourceSample);
+            const double rRatio = clip->warpMap.localTimeRatioAtSource(rightMid, cachedProject.bpm);
+            if (std::isfinite(rRatio))
+                tip += "  R " + juce::String(rRatio, 2) + "x";
+        }
+
+        const int pillW = std::min(waveformRect.getWidth() - 12, std::max(132, tip.length() * 6 + 16));
+        const int pillX = std::clamp(mx + 10, waveformRect.getX() + 6,
+                                     std::max(waveformRect.getX() + 6, waveformRect.getRight() - pillW - 6));
+        const int pillY = waveformRect.getY() + 22;
+        auto pill = juce::Rectangle<int>(pillX, pillY, pillW, 20);
+        g.setColour(theme::bgDarkest.withAlpha(0.90f));
+        g.fillRoundedRectangle(pill.toFloat(), 4.0f);
+        g.setColour(theme::accentCyan);
+        g.drawRoundedRectangle(pill.toFloat(), 4.0f, 1.0f);
+        g.setColour(theme::textPrimary);
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.drawText(tip, pill.reduced(4, 0), juce::Justification::centred, true);
+    }
+
+    // -------------------------------------------------------------------------
     // Live Playhead Needle (clip-local position)
     // -------------------------------------------------------------------------
     const double localPlayBeat = lastTelemetry.playheadBeat - clip->startBeat;
@@ -1181,6 +1584,137 @@ void WarpEditor::paint(juce::Graphics& g)
     g.restoreState();
 }
 
+void WarpEditor::showWaveformContextMenu(const juce::MouseEvent& e,
+                                         std::optional<size_t> markerHit,
+                                         std::optional<size_t> transientHit)
+{
+    const Clip* clip = findTargetClip(cachedProject);
+    if (clip == nullptr || !clip->audio.isValid())
+        return;
+
+    const double clickBeat = std::max(0.0, xToBeat(e.x));
+    const int64_t clickSample = clip->warpMap.beatToSourceRounded(clickBeat);
+    const bool markerLocked = markerHit.has_value()
+        && *markerHit < clip->warpMap.size()
+        && clip->warpMap[*markerHit].locked;
+
+    int manualCount = 0;
+    for (const auto& t : clip->analysisSummary.transients)
+    {
+        if (t.userCreated)
+            ++manualCount;
+    }
+
+    const int64_t transientSample = (transientHit.has_value()
+                                     && *transientHit < clip->analysisSummary.transients.size())
+        ? clip->analysisSummary.transients[*transientHit].samplePosition
+        : clickSample;
+    const bool pinEnabled = pinNeighborsBtn.getToggleState();
+
+    juce::PopupMenu menu;
+    if (markerHit.has_value())
+    {
+        menu.addItem(1, "Warp From Here");
+        menu.addItem(2, "Set 1.1.1 Here");
+        menu.addItem(3, "Reset Marker Stretch (Linear)", !markerLocked);
+        menu.addItem(4, "Delete Warp Marker", !markerLocked);
+        menu.addSeparator();
+    }
+
+    if (transientHit.has_value())
+    {
+        menu.addItem(10, "Promote Transient to Warp Marker");
+        menu.addItem(11, "Pin Neighbors & Prepare Transient Bend");
+        menu.addItem(12, "Delete Transient");
+        menu.addSeparator();
+    }
+
+    menu.addItem(20, "Add Manual Transient Here (Snap to Attack)");
+    menu.addItem(21, "Add Manual Transient Here (Exact Position)");
+    menu.addSeparator();
+    menu.addItem(22, "Auto-Pin Neighbor Transients on Bend", true, pinEnabled);
+    menu.addItem(23, "Clear All Manual Transients (" + juce::String(manualCount) + ")", manualCount > 0);
+    menu.addItem(24, "Reset All Warp Markers");
+
+    juce::Component::SafePointer<WarpEditor> safeThis(this);
+    menu.showMenuAsync(
+        juce::PopupMenu::Options().withTargetScreenArea({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+        [safeThis, markerHit, transientHit, clickSample, transientSample](int choice) {
+            if (safeThis == nullptr || choice == 0)
+                return;
+
+            if (choice == 1 && markerHit.has_value())
+            {
+                safeThis->selectedMarkerIndex = static_cast<int>(*markerHit);
+                safeThis->actionWarpFromHere();
+            }
+            else if (choice == 2 && markerHit.has_value())
+            {
+                safeThis->selectedMarkerIndex = static_cast<int>(*markerHit);
+                safeThis->actionSet111Here();
+            }
+            else if (choice == 3 && markerHit.has_value())
+            {
+                const size_t idx = *markerHit;
+                safeThis->mutateTargetClipWarpFast([idx](Clip& c) {
+                    c.warpMap.resetMarkerBeatToLinear(idx, true);
+                }, true, true, "Resetiran stretch odabranog Warp markera");
+            }
+            else if (choice == 4 && markerHit.has_value())
+            {
+                const size_t idx = *markerHit;
+                safeThis->mutateTargetClipWarpFast([idx](Clip& c) {
+                    c.warpMap.removeMarker(idx, true);
+                }, true, true, "Obrisan Warp marker");
+                safeThis->selectedMarkerIndex = -1;
+            }
+            else if (choice == 10 && transientHit.has_value())
+            {
+                int addedIdx = -1;
+                safeThis->mutateTargetClipWarpFast([transientSample, &addedIdx](Clip& c) {
+                    const double sr = c.audio.sampleRate > 0.0 ? c.audio.sampleRate : 48000.0;
+                    const int64_t tol = std::max<int64_t>(16, static_cast<int64_t>(std::llround(sr * 0.004)));
+                    if (auto res = c.warpMap.ensureMarkerAtSource(transientSample, tol, true))
+                        addedIdx = static_cast<int>(*res);
+                }, true, true, "Transient pretvoren u Warp marker");
+                safeThis->selectedMarkerIndex = addedIdx;
+            }
+            else if (choice == 11 && transientHit.has_value())
+            {
+                if (auto mIdx = safeThis->prepareTransientForBendStretch(*transientHit, true))
+                {
+                    safeThis->selectedMarkerIndex = static_cast<int>(*mIdx);
+                    safeThis->mutateTargetClipWarpFast([](Clip&) {}, true, false,
+                                                       "Susjedni transienti zakljucani — povuci za razvlacenje");
+                }
+            }
+            else if (choice == 12 && transientHit.has_value())
+            {
+                safeThis->removeManualTransientAtIndex(*transientHit);
+            }
+            else if (choice == 20)
+            {
+                safeThis->createManualTransientAtSample(clickSample, true, true);
+            }
+            else if (choice == 21)
+            {
+                safeThis->createManualTransientAtSample(clickSample, false, true);
+            }
+            else if (choice == 22)
+            {
+                safeThis->setPinNeighborsEnabled(!safeThis->isPinNeighborsEnabled());
+            }
+            else if (choice == 23)
+            {
+                safeThis->actionClearManualTransients();
+            }
+            else if (choice == 24)
+            {
+                safeThis->actionResetWarp();
+            }
+        });
+}
+
 void WarpEditor::mouseMove(const juce::MouseEvent& e)
 {
     const auto realHit = hitTestRealMarker(e.x, e.y);
@@ -1192,7 +1726,10 @@ void WarpEditor::mouseMove(const juce::MouseEvent& e)
     {
         hoveredMarkerIndex = newHovM;
         hoveredTransientIndex = newHovT;
-        setMouseCursor(newHovM >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        // Both real Warp Markers and transients are directly draggable to stretch!
+        setMouseCursor((newHovM >= 0 || newHovT >= 0)
+                           ? juce::MouseCursor::LeftRightResizeCursor
+                           : juce::MouseCursor::NormalCursor);
         repaint();
     }
 }
@@ -1202,73 +1739,118 @@ void WarpEditor::mouseDown(const juce::MouseEvent& e)
     grabKeyboardFocus();
     dragKind = DragKind::None;
     dragMarkerIndex = -1;
+    dragStartedFromTransient = false;
+    dragDidModify = false;
 
     const Clip* clip = findTargetClip(cachedProject);
     if (clip == nullptr || !clip->audio.isValid())
         return;
 
-    // 1. Real warp marker hit?
-    if (auto mIdx = hitTestRealMarker(e.x, e.y))
+    const auto realHit = hitTestRealMarker(e.x, e.y);
+    const auto transHit = realHit.has_value() ? std::nullopt : hitTestTransient(e.x, e.y);
+
+    // Right-click anywhere in ruler/waveform -> safe context menu
+    if (e.mods.isPopupMenu() && (rulerRect.contains(e.getPosition()) || waveformRect.contains(e.getPosition())))
     {
-        selectedMarkerIndex = static_cast<int>(*mIdx);
-        if (e.mods.isPopupMenu())
+        if (realHit.has_value())
+            selectedMarkerIndex = static_cast<int>(*realHit);
+        if (transHit.has_value())
+            selectedTransientIndex = static_cast<int>(*transHit);
+        showWaveformContextMenu(e, realHit, transHit);
+        return;
+    }
+
+    // Copy clip metadata by value BEFORE any mutation (prevents use-after-free when cachedProject refreshes!)
+    const double clipStartBeat = clip->startBeat;
+    const double clipSourceBpm = clip->sourceBpm;
+    const double clipSampleRate = clip->audio.sampleRate;
+
+    // 1. Real warp marker hit -> grab & stretch (Shift/Alt slides waveform underneath)
+    if (realHit.has_value() && *realHit < clip->warpMap.size())
+    {
+        const size_t idx = *realHit;
+        const bool isLocked = clip->warpMap[idx].locked;
+        const double mBeat = clip->warpMap[idx].beatPosition;
+        const int64_t mSrc = clip->warpMap[idx].sourceSample;
+
+        selectedMarkerIndex = static_cast<int>(idx);
+        selectedTransientIndex = -1;
+
+        if (!isLocked)
         {
-            // Right-click menu on warp marker
-            const size_t idx = *mIdx;
-            juce::PopupMenu menu;
-            menu.addItem(1, "Warp From Here");
-            menu.addItem(2, "Set 1.1.1 Here");
-            menu.addSeparator();
-            menu.addItem(3, "Delete Warp Marker", !clip->warpMap[idx].locked);
-            menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ e.getScreenX(), e.getScreenY(), 1, 1 }),
-                               [this, idx](int choice) {
-                                   selectedMarkerIndex = static_cast<int>(idx);
-                                   if (choice == 1) actionWarpFromHere();
-                                   else if (choice == 2) actionSet111Here();
-                                   else if (choice == 3)
-                                   {
-                                       mutateTargetClip([idx](Clip& c, Track&, Project&) {
-                                           c.warpMap.removeMarker(idx, true);
-                                       }, true, "Removed warp marker");
-                                       selectedMarkerIndex = -1;
-                                   }
-                               });
-            return;
+            // Capture one Project + WarpMap Undo snapshot for the entire continuous drag gesture
+            mutateTargetClipWarpFast([](Clip& c) { c.warpMap.beginDragEdit(); }, false, true);
+
+            dragMarkerIndex = static_cast<int>(idx);
+            dragStartedFromTransient = false;
+            dragStartBeat = mBeat;
+            dragStartSourceSample = mSrc;
+            dragSourceBpm = clipSourceBpm;
+            dragSourceSampleRate = clipSampleRate;
+            dragStartMouseX = e.x;
+            dragKind = (e.mods.isShiftDown() || e.mods.isAltDown())
+                ? DragKind::SlideMarkerSource
+                : DragKind::MoveMarkerBeat;
         }
-
-        // Capture one Undo snapshot for the entire continuous drag gesture
-        mutateTargetClip([](Clip& c, Track&, Project&) { c.warpMap.beginDragEdit(); }, false);
-
-        dragMarkerIndex = static_cast<int>(*mIdx);
-        dragStartBeat = clip->warpMap[*mIdx].beatPosition;
-        dragStartSourceSample = clip->warpMap[*mIdx].sourceSample;
-        dragStartMouseX = e.x;
-        // Shift or Alt modifier slides underlying waveform under the fixed beat marker
-        dragKind = (e.mods.isShiftDown() || e.mods.isAltDown())
-            ? DragKind::SlideMarkerSource
-            : DragKind::MoveMarkerBeat;
         repaint();
         return;
     }
 
-    // 2. Click on ruler or waveform -> seek & scrub audio live
+    // 2. Direct Transient Hit -> Audio Bend Stretch (promotes transient & optionally pins neighbors!)
+    if (transHit.has_value() && *transHit < clip->analysisSummary.transients.size())
+    {
+        const size_t tIdx = *transHit;
+        selectedTransientIndex = static_cast<int>(tIdx);
+
+        const bool pinNeighbors = pinNeighborsBtn.getToggleState() && !e.mods.isAltDown();
+        if (auto promoted = prepareTransientForBendStretch(tIdx, pinNeighbors))
+        {
+            // Re-fetch fresh Clip pointer AFTER mutation
+            const Clip* updatedClip = findTargetClip(cachedProject);
+            if (updatedClip != nullptr && *promoted < updatedClip->warpMap.size())
+            {
+                const size_t mIdx = *promoted;
+                selectedMarkerIndex = static_cast<int>(mIdx);
+                if (!updatedClip->warpMap[mIdx].locked)
+                {
+                    dragMarkerIndex = static_cast<int>(mIdx);
+                    dragStartedFromTransient = true;
+                    dragStartBeat = updatedClip->warpMap[mIdx].beatPosition;
+                    dragStartSourceSample = updatedClip->warpMap[mIdx].sourceSample;
+                    dragSourceBpm = clipSourceBpm;
+                    dragSourceSampleRate = clipSampleRate;
+                    dragStartMouseX = e.x;
+                    dragKind = (e.mods.isShiftDown() || e.mods.isAltDown())
+                        ? DragKind::SlideMarkerSource
+                        : DragKind::MoveMarkerBeat;
+                }
+            }
+        }
+        repaint();
+        return;
+    }
+
+    // 3. Click on empty ruler or waveform -> seek & scrub audio live
     if (rulerRect.contains(e.getPosition()) || waveformRect.contains(e.getPosition()))
     {
+        selectedTransientIndex = -1;
         dragKind = DragKind::ScrubRuler;
         const double localBeat = std::max(0.0, xToBeat(e.x));
-        audioEngine.scrubToBeat(clip->startBeat + localBeat);
+        audioEngine.scrubToBeat(clipStartBeat + localBeat);
         repaint();
     }
 }
 
 void WarpEditor::mouseDrag(const juce::MouseEvent& e)
 {
-    const Clip* clip = findTargetClip(cachedProject);
-    if (clip == nullptr || !clip->audio.isValid())
+    if (dragKind == DragKind::None)
         return;
 
     if (dragKind == DragKind::ScrubRuler)
     {
+        const Clip* clip = findTargetClip(cachedProject);
+        if (clip == nullptr || !clip->audio.isValid())
+            return;
         const double localBeat = std::max(0.0, xToBeat(e.x));
         audioEngine.scrubToBeat(clip->startBeat + localBeat);
         repaint();
@@ -1282,36 +1864,54 @@ void WarpEditor::mouseDrag(const juce::MouseEvent& e)
             ? getSelectedGridBeats()
             : 0.0;
         const size_t idx = static_cast<size_t>(dragMarkerIndex);
-        mutateTargetClip([idx, rawBeat, snapDiv](Clip& c, Track&, Project&) {
+        dragDidModify = true;
+        // Fast drag path: lock-free RT update without rebuilding Mixer DAG or spamming StretchCache!
+        mutateTargetClipWarpFast([idx, rawBeat, snapDiv](Clip& c) {
             c.warpMap.moveMarkerBeat(idx, rawBeat, snapDiv, false);
-        }, false);
+        }, false, false);
         return;
     }
 
     if (dragKind == DragKind::SlideMarkerSource && dragMarkerIndex >= 0)
     {
         // Modifier-drag slides waveform sample position under fixed beat marker
-        const double deltaBeats = static_cast<double>(dragStartMouseX - e.x) / pixelsPerBeat;
-        const double samplesPerBeat = (60.0 / std::clamp(clip->sourceBpm, kMinProjectBpm, kMaxProjectBpm))
-                                    * clip->audio.sampleRate;
+        const double deltaBeats = static_cast<double>(dragStartMouseX - e.x) / std::max(1.0, pixelsPerBeat);
+        const double safeBpm = std::clamp(dragSourceBpm, kMinProjectBpm, kMaxProjectBpm);
+        const double safeSr = (dragSourceSampleRate > 0.0) ? dragSourceSampleRate : 48000.0;
+        const double samplesPerBeat = (60.0 / safeBpm) * safeSr;
         const int64_t newSrc = dragStartSourceSample + static_cast<int64_t>(std::llround(deltaBeats * samplesPerBeat));
         const size_t idx = static_cast<size_t>(dragMarkerIndex);
-        mutateTargetClip([idx, newSrc](Clip& c, Track&, Project&) {
+        dragDidModify = true;
+        mutateTargetClipWarpFast([idx, newSrc](Clip& c) {
             c.warpMap.moveMarkerSource(idx, newSrc, false);
-        }, false);
+        }, false, false);
     }
 }
 
 void WarpEditor::mouseUp(const juce::MouseEvent& /*e*/)
 {
-    if (dragKind == DragKind::MoveMarkerBeat && onInfoStatus)
-        onInfoStatus("Moved warp marker (only adjacent segments adjusted)");
-    else if (dragKind == DragKind::SlideMarkerSource && onInfoStatus)
-        onInfoStatus("Slid waveform underneath fixed warp marker");
+    const DragKind finishedKind = dragKind;
+    const bool modified = dragDidModify;
+    const bool fromTransient = dragStartedFromTransient;
 
     dragKind = DragKind::None;
     dragMarkerIndex = -1;
+    dragStartedFromTransient = false;
+    dragDidModify = false;
+
+    if ((finishedKind == DragKind::MoveMarkerBeat || finishedKind == DragKind::SlideMarkerSource) && modified)
+    {
+        // Now that the drag gesture finished, trigger ONE high-quality StretchCache background render
+        const juce::String msg = (finishedKind == DragKind::SlideMarkerSource)
+            ? "Pomaknut valni oblik ispod Warp markera"
+            : (fromTransient
+                   ? "Razvucen transient (Bend)"
+                   : "Pomaknut Warp marker (prilagodjeni samo susjedni segmenti)");
+        mutateTargetClipWarpFast([](Clip&) {}, true, false, msg);
+    }
+
     refreshControlsFromClip();
+    repaint();
 }
 
 void WarpEditor::mouseDoubleClick(const juce::MouseEvent& e)
@@ -1320,45 +1920,60 @@ void WarpEditor::mouseDoubleClick(const juce::MouseEvent& e)
     if (clip == nullptr || !clip->audio.isValid())
         return;
 
-    // 1. Double-click existing real marker -> delete (if unlocked)
-    if (auto mIdx = hitTestRealMarker(e.x, e.y))
-    {
-        const size_t idx = *mIdx;
-        if (!clip->warpMap[idx].locked)
-        {
-            mutateTargetClip([idx](Clip& c, Track&, Project&) {
-                c.warpMap.removeMarker(idx, true);
-            }, true, "Removed warp marker");
-            selectedMarkerIndex = -1;
-        }
+    const bool inRulerFlagArea = rulerRect.expanded(0, 4).contains(e.getPosition());
+    const bool inWaveArea = waveformRect.contains(e.getPosition());
+    if (!inRulerFlagArea && !inWaveArea)
         return;
+
+    // 1. Double-click existing real Warp Marker flag in the ruler -> delete (if unlocked)
+    if (inRulerFlagArea)
+    {
+        if (auto mIdx = hitTestRealMarker(e.x, e.y))
+        {
+            const size_t idx = *mIdx;
+            if (idx < clip->warpMap.size() && !clip->warpMap[idx].locked)
+            {
+                mutateTargetClipWarpFast([idx](Clip& c) {
+                    c.warpMap.removeMarker(idx, true);
+                }, true, true, "Obrisan Warp marker");
+                selectedMarkerIndex = -1;
+            }
+            return;
+        }
     }
 
-    // 2. Double-click temporary transient marker -> promote to real Warp Marker!
+    // 2. Double-click existing transient (ruler or waveform)
     if (auto tIdx = hitTestTransient(e.x, e.y))
     {
-        const int64_t srcSample = clip->analysisSummary.transients[*tIdx].samplePosition;
-        int addedIdx = -1;
-        mutateTargetClip([srcSample, &addedIdx](Clip& c, Track&, Project&) {
-            if (auto res = c.warpMap.addMarkerAtSource(srcSample, true))
-                addedIdx = static_cast<int>(*res);
-        }, true, "Promoted transient to real Warp Marker");
-        selectedMarkerIndex = addedIdx;
-        return;
+        if (*tIdx < clip->analysisSummary.transients.size())
+        {
+            const size_t idx = *tIdx;
+            if (e.mods.isAltDown())
+            {
+                removeManualTransientAtIndex(idx);
+                return;
+            }
+
+            const int64_t srcSample = clip->analysisSummary.transients[idx].samplePosition;
+            int promotedIdx = -1;
+            mutateTargetClipWarpFast([srcSample, &promotedIdx](Clip& c) {
+                const double sr = c.audio.sampleRate > 0.0 ? c.audio.sampleRate : 48000.0;
+                const int64_t tol = std::max<int64_t>(16, static_cast<int64_t>(std::llround(sr * 0.004)));
+                if (auto res = c.warpMap.ensureMarkerAtSource(srcSample, tol, true))
+                    promotedIdx = static_cast<int>(*res);
+            }, true, true, "Transient pretvoren u Warp marker — povuci za razvlacenje");
+            selectedTransientIndex = static_cast<int>(idx);
+            selectedMarkerIndex = promotedIdx;
+            return;
+        }
     }
 
-    // 3. Double-click empty ruler/waveform -> create new Warp Marker at cursor
-    if (rulerRect.contains(e.getPosition()) || waveformRect.contains(e.getPosition()))
-    {
-        const double beat = std::max(0.0, xToBeat(e.x));
-        const int64_t srcSample = clip->warpMap.beatToSourceRounded(beat);
-        int addedIdx = -1;
-        mutateTargetClip([srcSample, &addedIdx](Clip& c, Track&, Project&) {
-            if (auto res = c.warpMap.addMarkerAtSource(srcSample, true))
-                addedIdx = static_cast<int>(*res);
-        }, true, "Added Warp Marker");
-        selectedMarkerIndex = addedIdx;
-    }
+    // 3. Double-click anywhere on the audio waveform (or ruler) -> create new manual transient + Warp Marker!
+    // Snaps precisely to local audio attack onset unless Shift is held for exact sample placement.
+    const double beat = std::max(0.0, xToBeat(e.x));
+    const int64_t approxSample = clip->warpMap.beatToSourceRounded(beat);
+    const bool refineToAttack = !e.mods.isShiftDown();
+    createManualTransientAtSample(approxSample, refineToAttack, true);
 }
 
 void WarpEditor::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
@@ -1388,14 +2003,48 @@ bool WarpEditor::keyPressed(const juce::KeyPress& key)
         if (selectedMarkerIndex >= 0)
         {
             const size_t idx = static_cast<size_t>(selectedMarkerIndex);
-            mutateTargetClip([idx](Clip& c, Track&, Project&) {
-                c.warpMap.removeMarker(idx, true);
-            }, true, "Deleted selected Warp Marker");
-            selectedMarkerIndex = -1;
-            return true;
+            bool removed = false;
+            mutateTargetClipWarpFast([idx, &removed](Clip& c) {
+                removed = c.warpMap.removeMarker(idx, true);
+            }, true, true, {});
+            if (removed)
+            {
+                selectedMarkerIndex = -1;
+                if (onInfoStatus)
+                    onInfoStatus("Obrisan odabrani Warp marker");
+                return true;
+            }
+        }
+        if (selectedTransientIndex >= 0)
+        {
+            return removeManualTransientAtIndex(static_cast<size_t>(selectedTransientIndex));
+        }
+    }
+
+    if (key.getModifiers().isCommandDown())
+    {
+        const juce::juce_wchar ch = juce::CharacterFunctions::toLowerCase(key.getTextCharacter());
+        if (ch == 'z' && !key.getModifiers().isShiftDown())
+        {
+            const Clip* clip = findTargetClip(cachedProject);
+            if (clip != nullptr && clip->warpMap.canUndo())
+            {
+                actionUndoWarp();
+                return true;
+            }
+        }
+        else if (ch == 'y' || (ch == 'z' && key.getModifiers().isShiftDown()))
+        {
+            const Clip* clip = findTargetClip(cachedProject);
+            if (clip != nullptr && clip->warpMap.canRedo())
+            {
+                actionRedoWarp();
+                return true;
+            }
         }
     }
     return false;
 }
 
 } // namespace sluga
+

@@ -92,6 +92,11 @@ public:
     static void showPreferencesDialog(PreferencesManager& prefsManager,
                                       std::function<void()> onSaved,
                                       StretchCache* stretchCache = nullptr);
+
+    // 11. Audio / ASIO Settings dialog (File Menu -> Audio / ASIO Settings..., Ctrl+Alt+,)
+    static void showAudioAsioSettingsDialog(class AudioEngine& audioEngine,
+                                            PreferencesManager& prefsManager,
+                                            std::function<void(const juce::String&)> onStatus);
 };
 
 } // namespace sluga

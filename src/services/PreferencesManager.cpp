@@ -33,6 +33,14 @@ bool PreferencesManager::set(const AppPreferences& prefs, juce::String* errorOut
     if (current.defaultBitDepth != 16 && current.defaultBitDepth != 24 && current.defaultBitDepth != 32)
         current.defaultBitDepth = 24;
     current.stretchCacheMaxSizeMb = std::clamp(current.stretchCacheMaxSizeMb, 32, 8192);
+    if (current.audioSampleRate > 0.0)
+        current.audioSampleRate = std::clamp(current.audioSampleRate, 8000.0, 384000.0);
+    else
+        current.audioSampleRate = 0.0;
+    if (current.audioBufferSize > 0)
+        current.audioBufferSize = std::clamp(current.audioBufferSize, 16, 8192);
+    else
+        current.audioBufferSize = 0;
 
     auto* obj = new juce::DynamicObject();
     obj->setProperty("autoSaveEnabled", current.autoSaveEnabled);
@@ -43,6 +51,11 @@ bool PreferencesManager::set(const AppPreferences& prefs, juce::String* errorOut
     obj->setProperty("stretchCacheMaxSizeMb", current.stretchCacheMaxSizeMb);
     obj->setProperty("defaultProjectsRoot", current.defaultProjectsRoot);
     obj->setProperty("ffmpegExecutablePath", current.ffmpegExecutablePath);
+    obj->setProperty("audioDeviceType", current.audioDeviceType);
+    obj->setProperty("audioOutputDeviceName", current.audioOutputDeviceName);
+    obj->setProperty("audioInputDeviceName", current.audioInputDeviceName);
+    obj->setProperty("audioSampleRate", current.audioSampleRate);
+    obj->setProperty("audioBufferSize", current.audioBufferSize);
 
     juce::String err;
     const bool ok = FileUtils::atomicWriteTextFile(storageFile, juce::JSON::toString(juce::var(obj), false), err);
@@ -71,6 +84,13 @@ void PreferencesManager::reload()
     if (root.isNotEmpty())
         current.defaultProjectsRoot = root;
     current.ffmpegExecutablePath = parsed.getProperty("ffmpegExecutablePath", "").toString();
+    current.audioDeviceType = parsed.getProperty("audioDeviceType", "").toString();
+    current.audioOutputDeviceName = parsed.getProperty("audioOutputDeviceName", "").toString();
+    current.audioInputDeviceName = parsed.getProperty("audioInputDeviceName", "").toString();
+    const double savedSr = static_cast<double>(parsed.getProperty("audioSampleRate", 0.0));
+    current.audioSampleRate = (savedSr >= 8000.0 && savedSr <= 384000.0) ? savedSr : 0.0;
+    const int savedBuf = static_cast<int>(parsed.getProperty("audioBufferSize", 0));
+    current.audioBufferSize = (savedBuf >= 16 && savedBuf <= 8192) ? savedBuf : 0;
 }
 
 juce::File PreferencesManager::getDefaultProjectsRoot() const

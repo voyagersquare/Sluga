@@ -75,6 +75,9 @@ set(SLUGA_COMMON_DEFS
     JUCE_STRICT_REFCOUNTEDPOINTER=1
     SLUGA_VERSION_STRING="${PROJECT_VERSION}"
 )
+if(WIN32)
+    list(APPEND SLUGA_COMMON_DEFS JUCE_ASIO=1)
+endif()
 
 # =============================================================================
 # Core Engine, Services & DSP Library (Model + Services + DSP + Engine + Host)
@@ -254,6 +257,8 @@ if(SLUGA_BUILD_TESTS)
         tests/WarpBenchAndSamples.cpp
         src/ui/ConsoleMixerView.h
         src/ui/ConsoleMixerView.cpp
+        src/ui/WarpEditor.h
+        src/ui/WarpEditor.cpp
     )
     target_link_libraries(SlugaTests PRIVATE
         SlugaCore

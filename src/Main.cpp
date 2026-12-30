@@ -147,6 +147,26 @@ public:
             content->selectTrack(4);
             content->setMainViewMode(sluga::MainViewMode::Arrangement);
             content->setBottomTab(sluga::BottomTab::WarpEditor);
+            engine.mutateClipWarpFast(4, false, 0, [](sluga::Clip& c) {
+                if (c.audio.isValid())
+                {
+                    const int64_t midSample = static_cast<int64_t>(c.audio.buffer->getNumSamples()) / 2;
+                    const int64_t qSample = static_cast<int64_t>(c.audio.buffer->getNumSamples()) / 4;
+                    const int64_t q3Sample = (static_cast<int64_t>(c.audio.buffer->getNumSamples()) * 3) / 4;
+                    sluga::TransientCandidate manual;
+                    manual.samplePosition = midSample;
+                    manual.strength = 1.0f;
+                    manual.userCreated = true;
+                    c.analysisSummary.transients.push_back(manual);
+                    c.warpMap.ensureMarkerAtSource(qSample, 128, false);
+                    c.warpMap.ensureMarkerAtSource(q3Sample, 128, false);
+                    if (auto mIdx = c.warpMap.ensureMarkerAtSource(midSample, 128, false))
+                    {
+                        const double curBeat = c.warpMap[*mIdx].beatPosition;
+                        c.warpMap.moveMarkerBeat(*mIdx, curBeat + 0.35, 0.0, false);
+                    }
+                }
+            }, false, false);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_warp_editor.png"));
 

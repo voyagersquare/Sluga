@@ -352,11 +352,12 @@ void BeatsEngine::triggerSliceAt(int64_t sliceStartSample, int64_t maxKnownSampl
 
 float BeatsEngine::readInterpolatedSample(int channel, double pos) const noexcept
 {
-    if (pos < 0.0)
+    if (pos < 0.0 || !std::isfinite(pos) || ringWritePos <= 0 || ringCapacity <= 0
+        || channel < 0 || channel >= static_cast<int>(ringBuffers.size()))
         return 0.0f;
 
     const int64_t i1 = static_cast<int64_t>(std::floor(pos));
-    if (i1 >= ringWritePos)
+    if (i1 < 0 || i1 >= ringWritePos)
         return 0.0f;
 
     const float frac = static_cast<float>(pos - static_cast<double>(i1));
@@ -416,7 +417,7 @@ void BeatsEngine::renderOneOutputSample(float* const* outputChannels, int outInd
         const size_t slot = static_cast<size_t>(virtualIndex & ringMask);
         for (int ch = 0; ch < numChannels; ++ch)
         {
-            if (outputChannels[ch] != nullptr)
+            if (outputChannels != nullptr && outputChannels[ch] != nullptr)
                 outputChannels[ch][outIndex] = (virtualIndex >= 0 && virtualIndex < ringWritePos)
                     ? ringBuffers[static_cast<size_t>(ch)][slot]
                     : 0.0f;
@@ -448,12 +449,13 @@ void BeatsEngine::renderOneOutputSample(float* const* outputChannels, int outInd
         if (effectiveEnd > maxReadable)
             effectiveEnd = maxReadable;
 
-        const double sliceLen = effectiveEnd - primaryVoice.sliceStart;
+        const double sliceLen = std::max(0.0, effectiveEnd - primaryVoice.sliceStart);
         const double attackProtect = std::min(sliceLen * 0.35, sampleRate * 0.025);
         const double loopStart = primaryVoice.sliceStart + attackProtect;
         const double loopEnd = effectiveEnd;
-        const double tailLen = loopEnd - loopStart;
-        const int loopXfade = std::clamp(static_cast<int>(std::floor(tailLen * 0.35)), 16, tailCrossfadeSamples);
+        const double tailLen = std::max(0.0, loopEnd - loopStart);
+        const int maxXfade = std::max(16, tailCrossfadeSamples);
+        const int loopXfade = std::clamp(static_cast<int>(std::floor(tailLen * 0.35)), 16, maxXfade);
 
         const bool hitForwardEnd = (primaryVoice.direction > 0)
                                 && (primaryVoice.sliceEnd > primaryVoice.sliceStart + 16.0 || primaryVoice.readPos >= maxReadable - 2.0)
@@ -575,8 +577,8 @@ void BeatsEngine::renderOneOutputSample(float* const* outputChannels, int outInd
 
     for (int ch = 0; ch < numChannels; ++ch)
     {
-        if (outputChannels[ch] != nullptr)
-            outputChannels[ch][outIndex] = outSamples[ch];
+        if (outputChannels != nullptr && outputChannels[ch] != nullptr)
+            outputChannels[ch][outIndex] = std::isfinite(outSamples[ch]) ? outSamples[ch] : 0.0f;
     }
 }
 

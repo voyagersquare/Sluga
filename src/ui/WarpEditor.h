@@ -16,9 +16,12 @@ namespace sluga
 //
 // Features:
 // - Warped stereo waveform rendering mapped pixel-by-pixel through WarpMap::beatToSource
-// - Temporary transient markers (double-click to promote to real Warp Marker) + Sensitivity slider
+// - Manual transient creation: double-click anywhere on the audio waveform/transient to add a
+//   refined attack transient (Shift+double-click for exact sample), preserved across re-analysis
+// - Direct transient stretching (Audio Bend workflow): drag ANY detected or manual transient
+//   across the waveform to stretch it smoothly with optional Auto-Pin Neighbors
 // - Real Warp Markers: drag to move beat (alters only adjacent segments), Shift/Alt+drag to slide
-//   waveform under marker, double-click/Delete to remove, double-click empty ruler to add
+//   waveform under marker, double-click/Delete to remove, right-click context menu everywhere
 // - Snap to grid (straight & triplet divisions), Undo/Redo, Lock Clip Start/End Bounds
 // - Musical commands: Warp From Here, Set 1.1.1 Here, Halve BPM, Double BPM, Reset Warp
 // - Auto-Warp with estimated BPM, confidence, and x0.5 / x2 tempo buttons
@@ -44,6 +47,15 @@ public:
     bool selectFirstAudioClipInProject();
     void syncFromEngine(const Project& project, const EngineTelemetry& tel);
 
+    // Programmatic transient & bend-stretch actions (shared by mouse UI, context menus, and automated tests)
+    bool createManualTransientAtSample(int64_t approxSample,
+                                       bool refineToAttack = true,
+                                       bool alsoPromoteWarpMarker = true);
+    bool removeManualTransientAtIndex(size_t transientIndex);
+    std::optional<size_t> prepareTransientForBendStretch(size_t transientIndex, bool pinNeighbors);
+    void setPinNeighborsEnabled(bool enabled);
+    bool isPinNeighborsEnabled() const noexcept { return pinNeighborsBtn.getToggleState(); }
+
     std::function<void()> onProjectChanged;
     std::function<void(const juce::String&)> onInfoStatus;
 
@@ -62,6 +74,10 @@ private:
     void mutateTargetClip(const std::function<void(Clip&, Track&, Project&)>& fn,
                           bool pushProjectUndo = true,
                           const juce::String& statusMsg = {});
+    void mutateTargetClipWarpFast(const std::function<void(Clip&)>& fn,
+                                  bool scheduleHqCache,
+                                  bool pushProjectUndo = false,
+                                  const juce::String& statusMsg = {});
 
     // Analysis, Auto-Warp & Quantize actions
     void runTransientReanalysis();
@@ -74,6 +90,10 @@ private:
     void actionResetWarp();
     void actionUndoWarp();
     void actionRedoWarp();
+    void actionClearManualTransients();
+    void showWaveformContextMenu(const juce::MouseEvent& e,
+                                 std::optional<size_t> markerHit,
+                                 std::optional<size_t> transientHit);
 
     // Coordinate helpers inside waveformArea / rulerArea
     double xToBeat(int x) const noexcept;
@@ -87,20 +107,26 @@ private:
     EngineTelemetry lastTelemetry;
     ClipSelection target { 0, false, 0 };
     bool updatingUi = false;
+    juce::String lastAutoModeLabel;
 
-    // Viewport & interactive marker state
+    // Viewport & interactive marker/transient state
     double pixelsPerBeat = 96.0;
     double scrollBeats = 0.0;
     int selectedMarkerIndex = -1;
+    int selectedTransientIndex = -1;
     int hoveredMarkerIndex = -1;
     int hoveredTransientIndex = -1;
 
     enum class DragKind { None, ScrubRuler, MoveMarkerBeat, SlideMarkerSource };
     DragKind dragKind = DragKind::None;
     int dragMarkerIndex = -1;
+    bool dragStartedFromTransient = false;
     double dragStartBeat = 0.0;
     int64_t dragStartSourceSample = 0;
+    double dragSourceBpm = 120.0;
+    double dragSourceSampleRate = 48000.0;
     int dragStartMouseX = 0;
+    bool dragDidModify = false;
 
     // Left sidebar controls
     juce::TextButton warpToggleBtn { "WARP" };
@@ -139,6 +165,7 @@ private:
     juce::TextButton cmdHalveBpmBtn     { "/2 BPM" };
     juce::TextButton cmdDoubleBpmBtn    { "x2 BPM" };
     juce::TextButton cmdResetWarpBtn    { "Reset" };
+    juce::TextButton pinNeighborsBtn    { "Pin" };
     juce::TextButton lockBoundsBtn      { "Lock" };
     juce::TextButton snapToggleBtn      { "Snap" };
     juce::TextButton undoWarpBtn        { "Undo" };

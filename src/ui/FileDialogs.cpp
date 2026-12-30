@@ -1,6 +1,9 @@
 #include "ui/FileDialogs.h"
+#include "engine/AudioEngine.h"
 #include "services/FileUtils.h"
 #include "ui/SlugaLookAndFeel.h"
+
+#include <juce_audio_utils/juce_audio_utils.h>
 
 namespace sluga
 {
@@ -1235,7 +1238,7 @@ public:
         saveBtn.setButtonText("Save Preferences");
         saveBtn.setColour(juce::TextButton::buttonColourId, theme::accentCyan.withAlpha(0.32f));
         saveBtn.onClick = [this] {
-            AppPreferences next;
+            AppPreferences next = prefsManager.get();
             next.autoSaveEnabled = autoSaveToggle.getToggleState();
             next.autoSaveIntervalMinutes = static_cast<int>(intervalSlider.getValue());
             next.maxBackupCount = static_cast<int>(maxBackupsSlider.getValue());
@@ -1332,6 +1335,229 @@ private:
     juce::ComboBox srBox, bitBox;
     juce::TextEditor rootEd, ffEd;
     juce::TextButton clearCacheBtn, browseRootBtn, saveBtn, cancelBtn;
+};
+
+// =============================================================================
+// 11. Audio / ASIO Settings Dialog (File Menu -> Audio / ASIO Settings...)
+// =============================================================================
+class AudioAsioSettingsContent : public juce::Component,
+                                 private juce::ChangeListener,
+                                 private juce::Timer
+{
+public:
+    AudioAsioSettingsContent(AudioEngine& engine,
+                             PreferencesManager& pm,
+                             std::function<void(const juce::String&)> onStatusCb)
+        : audioEngine(engine),
+          prefsManager(pm),
+          onStatus(std::move(onStatusCb)),
+          selector(engine.getDeviceManager(),
+                   0, 32,   // min/max input channels (supports multi-channel ASIO interfaces)
+                   0, 32,   // min/max output channels
+                   true,    // show MIDI inputs
+                   false,   // MIDI output selector
+                   true,    // show stereo channel pairs
+                   false)   // show all sample rates & buffer sizes
+    {
+        addAndMakeVisible(selector);
+
+        asioPanelBtn.setButtonText("ASIO Control Panel...");
+        asioPanelBtn.setTooltip("Otvori nativni hardverski ASIO Control Panel odabranog audio sucelja");
+        asioPanelBtn.setColour(juce::TextButton::buttonColourId, theme::accentAmber.withAlpha(0.28f));
+        asioPanelBtn.onClick = [this] {
+            juce::String err;
+            if (!audioEngine.openAsioControlPanel(&err))
+                FileDialogs::showInfo("ASIO Control Panel", err);
+            refreshStatus();
+        };
+
+        testToneBtn.setButtonText("Test Sound");
+        testToneBtn.setTooltip("Reproduciraj kratki testni ton na aktivnom audio izlazu");
+        testToneBtn.onClick = [this] {
+            audioEngine.playAudioTestTone();
+            if (onStatus)
+                onStatus("Testni audio ton poslan na aktivni izlaz.");
+        };
+
+        rescanBtn.setButtonText("Rescan");
+        rescanBtn.setTooltip("Ponovno skeniraj dostupne ASIO / WASAPI / ALSA audio uredjaje");
+        rescanBtn.onClick = [this] {
+            for (auto* type : audioEngine.getDeviceManager().getAvailableDeviceTypes())
+            {
+                if (type != nullptr)
+                    type->scanForDevices();
+            }
+            refreshStatus();
+            if (onStatus)
+                onStatus("Popis ASIO i audio uredjaja osvjezen.");
+        };
+
+        saveBtn.setButtonText("Save & Apply");
+        saveBtn.setColour(juce::TextButton::buttonColourId, theme::accentCyan.withAlpha(0.32f));
+        saveBtn.onClick = [this] {
+            const auto updated = audioEngine.captureAudioPreferences(prefsManager.get());
+            juce::String err;
+            if (!prefsManager.set(updated, &err))
+            {
+                FileDialogs::showError("Greska pri spremanju Audio/ASIO postavki", err);
+                return;
+            }
+            const auto st = audioEngine.getAudioDeviceStatus();
+            const juce::String summary = "Audio / ASIO postavke spremljene: "
+                + (st.currentDeviceType.isNotEmpty() ? st.currentDeviceType : "None")
+                + " / "
+                + (st.currentDeviceName.isNotEmpty() ? st.currentDeviceName : "Default")
+                + " @ " + juce::String(st.sampleRate / 1000.0, 1) + " kHz, "
+                + juce::String(st.bufferSizeSamples) + " smp ("
+                + juce::String(st.roundTripLatencyMs, 1) + " ms RT)";
+            auto cb = onStatus;
+            closeParentDialog(this);
+            if (cb)
+                cb(summary);
+        };
+
+        closeBtn.setButtonText("Close");
+        closeBtn.onClick = [this] { closeParentDialog(this); };
+
+        for (auto* b : { &asioPanelBtn, &testToneBtn, &rescanBtn, &saveBtn, &closeBtn })
+            addAndMakeVisible(*b);
+
+        audioEngine.getDeviceManager().addChangeListener(this);
+        refreshStatus();
+        startTimerHz(4);
+        setSize(610, 560);
+    }
+
+    ~AudioAsioSettingsContent() override
+    {
+        stopTimer();
+        audioEngine.getDeviceManager().removeChangeListener(this);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(theme::bgPanel);
+
+        // Top live Audio / ASIO diagnostics card
+        auto card = statusCardRect.toFloat();
+        g.setColour(theme::bgDarkest);
+        g.fillRoundedRectangle(card, 5.0f);
+        g.setColour(status.isAsioActive ? theme::accentGreen.withAlpha(0.75f) : theme::borderStrong);
+        g.drawRoundedRectangle(card, 5.0f, 1.0f);
+
+        auto inner = statusCardRect.reduced(12, 8);
+        auto topRow = inner.removeFromTop(22);
+
+        // Driver mode pill badge (ASIO / WASAPI / ALSA / OFFLINE)
+        const juce::String driverBadge = status.isAsioActive
+            ? "ASIO ACTIVE"
+            : (status.currentDeviceType.isNotEmpty() ? status.currentDeviceType.toUpperCase() : "OFFLINE");
+        const juce::Colour badgeCol = status.isAsioActive
+            ? theme::accentGreen
+            : (status.currentDeviceName.isNotEmpty() ? theme::accentCyan : theme::textMuted);
+
+        auto pill = topRow.removeFromLeft(112);
+        g.setColour(badgeCol.withAlpha(0.22f));
+        g.fillRoundedRectangle(pill.toFloat(), 4.0f);
+        g.setColour(badgeCol);
+        g.drawRoundedRectangle(pill.toFloat(), 4.0f, 1.0f);
+        g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+        g.drawText(driverBadge, pill, juce::Justification::centred, false);
+
+        topRow.removeFromLeft(10);
+        g.setColour(theme::textPrimary);
+        g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+        const juce::String devTitle = status.currentDeviceName.isNotEmpty()
+            ? status.currentDeviceName
+            : "Nijedan audio uredjaj nije aktivan";
+        g.drawText(devTitle, topRow, juce::Justification::centredLeft, true);
+
+        inner.removeFromTop(4);
+        auto midRow = inner.removeFromTop(18);
+        g.setColour(theme::textSecondary);
+        g.setFont(juce::Font(juce::FontOptions(11.0f)));
+        const juce::String srBufText = "Sample Rate: " + juce::String(status.sampleRate / 1000.0, 1) + " kHz"
+            + "   |   Buffer: " + juce::String(status.bufferSizeSamples) + " smp"
+            + "   |   In: " + juce::String(status.inputLatencyMs, 1) + " ms"
+            + "   |   Out: " + juce::String(status.outputLatencyMs, 1) + " ms"
+            + "   |   Round-Trip: " + juce::String(status.roundTripLatencyMs, 1) + " ms";
+        g.drawText(srBufText, midRow, juce::Justification::centredLeft, true);
+
+        inner.removeFromTop(4);
+        g.setFont(juce::Font(juce::FontOptions(10.5f)));
+        juce::String hint;
+        if (status.isAsioActive)
+        {
+            g.setColour(theme::accentGreen);
+            hint = "Nativni ASIO driver aktivan (niska latencija). Klikni 'ASIO Control Panel...' za hardverske postavke buffer-a.";
+        }
+        else if (status.asioCompiledIn && status.asioDriverAvailable)
+        {
+            g.setColour(theme::accentAmber);
+            hint = "ASIO podrska je spremna (" + juce::String(status.availableAsioDevices.size())
+                 + " drivera pronadjeno). Odaberi 'ASIO' pod Audio Device Type za najnizu latenciju.";
+        }
+        else if (status.asioCompiledIn)
+        {
+            g.setColour(theme::textMuted);
+            hint = "ASIO je ukljucen u Slugi, ali na sustavu nije instaliran ASIO driver (npr. driver sucelja ili ASIO4ALL). Koristi se WASAPI.";
+        }
+        else
+        {
+            g.setColour(theme::textMuted);
+            hint = "ASIO je dostupan na Windows 10/11 verziji Sluge; na ovoj platformi koristi se nativni audio sustav ("
+                 + (status.currentDeviceType.isNotEmpty() ? status.currentDeviceType : "ALSA/JACK") + ").";
+        }
+        g.drawText(hint, inner, juce::Justification::centredLeft, true);
+    }
+
+    void resized() override
+    {
+        auto a = getLocalBounds().reduced(14);
+        statusCardRect = a.removeFromTop(82);
+        a.removeFromTop(10);
+
+        auto foot = a.removeFromBottom(32);
+        a.removeFromBottom(10);
+        selector.setBounds(a);
+
+        asioPanelBtn.setBounds(foot.removeFromLeft(154));
+        foot.removeFromLeft(6);
+        testToneBtn.setBounds(foot.removeFromLeft(90));
+        foot.removeFromLeft(6);
+        rescanBtn.setBounds(foot.removeFromLeft(74));
+
+        closeBtn.setBounds(foot.removeFromRight(80));
+        foot.removeFromRight(6);
+        saveBtn.setBounds(foot.removeFromRight(116));
+    }
+
+private:
+    void changeListenerCallback(juce::ChangeBroadcaster*) override
+    {
+        refreshStatus();
+    }
+
+    void timerCallback() override
+    {
+        refreshStatus();
+    }
+
+    void refreshStatus()
+    {
+        status = audioEngine.getAudioDeviceStatus();
+        asioPanelBtn.setEnabled(status.hasHardwareControlPanel);
+        testToneBtn.setEnabled(status.currentDeviceName.isNotEmpty());
+        repaint();
+    }
+
+    AudioEngine& audioEngine;
+    PreferencesManager& prefsManager;
+    std::function<void(const juce::String&)> onStatus;
+    AudioDeviceStatusInfo status;
+    juce::Rectangle<int> statusCardRect;
+    juce::AudioDeviceSelectorComponent selector;
+    juce::TextButton asioPanelBtn, testToneBtn, rescanBtn, saveBtn, closeBtn;
 };
 
 } // namespace
@@ -1467,6 +1693,14 @@ void FileDialogs::showPreferencesDialog(PreferencesManager& prefsManager,
                                         StretchCache* stretchCache)
 {
     launchStyledDialog("Preferences", new PreferencesContent(prefsManager, std::move(onSaved), stretchCache));
+}
+
+void FileDialogs::showAudioAsioSettingsDialog(AudioEngine& audioEngine,
+                                              PreferencesManager& prefsManager,
+                                              std::function<void(const juce::String&)> onStatus)
+{
+    launchStyledDialog("Audio / ASIO Settings",
+        new AudioAsioSettingsContent(audioEngine, prefsManager, std::move(onStatus)), true);
 }
 
 } // namespace sluga

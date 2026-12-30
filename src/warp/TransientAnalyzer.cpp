@@ -881,4 +881,140 @@ std::vector<int64_t> TransientAnalyzer::extractTransientSamples(const AnalysisSu
     return samples;
 }
 
+int64_t TransientAnalyzer::refineManualTransientSample(const juce::AudioBuffer<float>& buffer,
+                                                       double sampleRate,
+                                                       int64_t approxSample,
+                                                       double searchWindowMs) noexcept
+{
+    const int total = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+    if (total <= 0 || numCh <= 0)
+        return 0;
+
+    const int64_t clampedApprox = std::clamp<int64_t>(approxSample, 0, static_cast<int64_t>(total - 1));
+    const double safeSr = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
+    const int radius = std::max(8, static_cast<int>(std::llround(safeSr * std::clamp(searchWindowMs, 1.0, 40.0) * 0.001)));
+
+    const int64_t winStart = std::max<int64_t>(0, clampedApprox - radius);
+    const int64_t winEnd = std::min<int64_t>(static_cast<int64_t>(total - 1), clampedApprox + radius);
+    if (winEnd <= winStart)
+        return clampedApprox;
+
+    const float invCh = 1.0f / static_cast<float>(numCh);
+    auto monoAt = [&](int64_t idx) noexcept -> float {
+        float sum = 0.0f;
+        const int sIdx = static_cast<int>(idx);
+        for (int ch = 0; ch < numCh; ++ch)
+        {
+            const float v = buffer.getSample(ch, sIdx);
+            if (std::isfinite(v))
+                sum += v;
+        }
+        return sum * invCh;
+    };
+
+    // 1. Find local peak amplitude inside +-searchWindowMs around the clicked sample
+    float localPeak = 0.0f;
+    int64_t peakIdx = clampedApprox;
+    for (int64_t i = winStart; i <= winEnd; ++i)
+    {
+        const float a = std::abs(monoAt(i));
+        if (a > localPeak)
+        {
+            localPeak = a;
+            peakIdx = i;
+        }
+    }
+    if (localPeak < 1e-4f)
+        return clampedApprox;
+
+    // 2. Backtrack from peak to where short envelope first crosses 14% of peak (attack onset)
+    const int envRadius = std::max(2, static_cast<int>(std::llround(safeSr * 0.00025)));
+    const float riseThreshold = localPeak * 0.14f;
+    int64_t onsetIdx = peakIdx;
+    for (int64_t i = peakIdx; i >= winStart; --i)
+    {
+        float localEnv = 0.0f;
+        const int64_t e0 = std::max<int64_t>(0, i - envRadius);
+        const int64_t e1 = std::min<int64_t>(static_cast<int64_t>(total - 1), i + envRadius);
+        for (int64_t j = e0; j <= e1; ++j)
+            localEnv = std::max(localEnv, std::abs(monoAt(j)));
+
+        if (localEnv < riseThreshold)
+        {
+            onsetIdx = std::min(peakIdx, i + 1);
+            break;
+        }
+        onsetIdx = i;
+    }
+
+    // 3. Snap within +-0.25 ms to nearest preceding zero-crossing for click-free Beats slicing
+    const int snapBack = std::max(4, static_cast<int>(std::llround(safeSr * 0.00025)));
+    const int64_t snapStart = std::max<int64_t>(0, onsetIdx - snapBack);
+    int64_t bestZero = onsetIdx;
+    float bestAbs = std::abs(monoAt(onsetIdx));
+    for (int64_t i = onsetIdx; i > snapStart; --i)
+    {
+        const float cur = monoAt(i);
+        const float prev = monoAt(i - 1);
+        if ((prev <= 0.0f && cur >= 0.0f) || (prev >= 0.0f && cur <= 0.0f))
+        {
+            bestZero = (std::abs(prev) < std::abs(cur)) ? (i - 1) : i;
+            break;
+        }
+        if (std::abs(cur) < bestAbs)
+        {
+            bestAbs = std::abs(cur);
+            bestZero = i;
+        }
+    }
+
+    return std::clamp<int64_t>(bestZero, 0, static_cast<int64_t>(total - 1));
+}
+
+std::vector<TransientCandidate> TransientAnalyzer::mergeManualTransients(
+    std::vector<TransientCandidate> autoTransients,
+    const std::vector<TransientCandidate>& existingTransients,
+    double sampleRate,
+    double mergeGapMs)
+{
+    const double safeSr = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
+    const int64_t gapSamples = std::max<int64_t>(8, static_cast<int64_t>(std::llround(safeSr * std::clamp(mergeGapMs, 1.0, 50.0) * 0.001)));
+
+    std::vector<TransientCandidate> manuals;
+    for (const auto& t : existingTransients)
+    {
+        if (t.userCreated && t.samplePosition >= 0)
+            manuals.push_back(t);
+    }
+
+    if (manuals.empty())
+        return autoTransients;
+
+    // Remove auto-detected transients that collide closely with a user-placed manual transient (user wins!)
+    autoTransients.erase(
+        std::remove_if(autoTransients.begin(), autoTransients.end(),
+                       [&](const TransientCandidate& a) {
+                           for (const auto& m : manuals)
+                           {
+                               if (std::abs(a.samplePosition - m.samplePosition) <= gapSamples)
+                                   return true;
+                           }
+                           return false;
+                       }),
+        autoTransients.end());
+
+    for (const auto& m : manuals)
+        autoTransients.push_back(m);
+
+    std::sort(autoTransients.begin(), autoTransients.end(),
+              [](const TransientCandidate& a, const TransientCandidate& b) {
+                  if (a.samplePosition != b.samplePosition)
+                      return a.samplePosition < b.samplePosition;
+                  return a.userCreated && !b.userCreated;
+              });
+
+    return autoTransients;
+}
+
 } // namespace sluga

@@ -732,16 +732,18 @@ void TonesEngine::synthesizeOneGrain(bool allowEndPad) noexcept
 
 void TonesEngine::pushWsolaSampleToFifo(float s0, float s1) noexcept
 {
-    outFifo[0][static_cast<size_t>(outFifoWrite)] = s0;
+    if (outFifoCapacity <= 0 || outFifoCount >= outFifoCapacity)
+        return;
+    outFifo[0][static_cast<size_t>(outFifoWrite)] = std::isfinite(s0) ? s0 : 0.0f;
     if (numChannels > 1)
-        outFifo[1][static_cast<size_t>(outFifoWrite)] = s1;
+        outFifo[1][static_cast<size_t>(outFifoWrite)] = std::isfinite(s1) ? s1 : 0.0f;
     outFifoWrite = (outFifoWrite + 1) & outFifoMask;
     ++outFifoCount;
 }
 
 int TonesEngine::popWsolaFifo(float* const* dst, int maxSamples) noexcept
 {
-    const int n = std::min(outFifoCount, maxSamples);
+    const int n = std::clamp(maxSamples, 0, outFifoCount);
     for (int i = 0; i < n; ++i)
     {
         const int idx = outFifoRead;
@@ -970,6 +972,17 @@ int TonesEngine::process(const float* const* inputChannels,
     };
 
     // Two-stage cascade: Pitch-Synchronous WSOLA (ratio * pitchFactor) -> Kaiser Windowed-Sinc Resampler (1 / pitchFactor)
+    if (numOutputSamples == 0 && numInputSamples > 0)
+    {
+        // Pre-roll priming path (e.g. ClipWarpPlayer::primeStretchEngineAt): feed WSOLA ring without emitting output
+        int wsolaConsumed = 0;
+        (void)processWsolaStage(inputChannels, numInputSamples, nullptr, 0, &wsolaConsumed);
+        if (inputSamplesConsumed != nullptr)
+            *inputSamplesConsumed = wsolaConsumed;
+        logicalSourceCursor += wsolaConsumed;
+        return 0;
+    }
+
     int guard = 0;
     while (totalProduced < numOutputSamples && guard < 64)
     {

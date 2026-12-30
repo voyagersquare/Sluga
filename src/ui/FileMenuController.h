@@ -54,6 +54,7 @@ public:
 
     void actionProjectSettings();
     void actionProjectMediaAndCleanup();
+    void actionAudioAsioSettings();
     void actionPreferences();
     void actionExit();
 

@@ -32,6 +32,7 @@ enum MenuIds
 
     kProjectSettings = 400,
     kProjectMediaCleanup,
+    kAudioAsioSettings,
     kPreferences,
     kExit,
 
@@ -252,6 +253,7 @@ void FileMenuController::showFileMenu(juce::Component* targetButton)
 
     fileMenu.addItem(kProjectSettings, "Project Settings...", hasOpen);
     fileMenu.addItem(kProjectMediaCleanup, "Project Media and Cleanup...", hasOpen && projectManager.getCurrentProjectDirectory().isDirectory());
+    fileMenu.addItem(kAudioAsioSettings, "Audio / ASIO Settings...\tCtrl+Alt+,", true);
     fileMenu.addItem(kPreferences, "Preferences...\tCtrl+,", true);
 
     fileMenu.addSeparator();
@@ -302,6 +304,7 @@ void FileMenuController::showFileMenu(juce::Component* targetButton)
             case kExportMidi:              actionExportMidiFile(); break;
             case kProjectSettings:         actionProjectSettings(); break;
             case kProjectMediaCleanup:     actionProjectMediaAndCleanup(); break;
+            case kAudioAsioSettings:       actionAudioAsioSettings(); break;
             case kPreferences:             actionPreferences(); break;
             case kExit:                    actionExit(); break;
             default: break;
@@ -310,7 +313,7 @@ void FileMenuController::showFileMenu(juce::Component* targetButton)
 }
 
 // =============================================================================
-// Keyboard Shortcuts (Alt+F, Ctrl+N/O/W/S/I/E/,, Alt+F4)
+// Keyboard Shortcuts (Alt+F, Ctrl+N/O/W/S/I/E/,, Ctrl+Alt+,, Alt+F4)
 // =============================================================================
 bool FileMenuController::handleKeyPress(const juce::KeyPress& key, juce::Component* fileButtonAnchor)
 {
@@ -336,7 +339,10 @@ bool FileMenuController::handleKeyPress(const juce::KeyPress& key, juce::Compone
     {
         if (keyCode == ',' || lowerChar == ',')
         {
-            actionPreferences();
+            if (mods.isAltDown())
+                actionAudioAsioSettings();
+            else
+                actionPreferences();
             return true;
         }
         if (keyCode == 'N' || keyCode == 'n' || lowerChar == 'n')
@@ -920,6 +926,19 @@ void FileMenuController::actionProjectMediaAndCleanup()
 {
     if (!projectManager.hasOpenProject()) return;
     FileDialogs::showProjectMediaCleanupDialog(projectManager, onStatus);
+}
+
+void FileMenuController::actionAudioAsioSettings()
+{
+    FileDialogs::showAudioAsioSettingsDialog(
+        audioEngine,
+        preferencesManager,
+        [this](const juce::String& statusMsg) {
+            if (onStatus && statusMsg.isNotEmpty())
+                onStatus(statusMsg);
+            if (onUiRefresh)
+                onUiRefresh();
+        });
 }
 
 void FileMenuController::actionPreferences()

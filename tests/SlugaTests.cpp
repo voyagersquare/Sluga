@@ -629,6 +629,41 @@ int main(int argc, char** argv)
             pm.closeProject();
             check(!pm.hasOpenProject(), "Close Project: closes active project and clears open state");
         }
+
+        // 17. Audio / ASIO Preferences Persistence & AudioEngine ASIO Status Safety
+        {
+            const auto asioPrefsFile = sandbox.getChildFile("asio_prefs_test.json");
+            PreferencesManager pmSave(asioPrefsFile);
+            auto p = pmSave.get();
+            p.audioDeviceType = "ASIO";
+            p.audioOutputDeviceName = "Focusrite USB ASIO";
+            p.audioInputDeviceName = "Focusrite USB ASIO";
+            p.audioSampleRate = 96000.0;
+            p.audioBufferSize = 128;
+            juce::String err;
+            const bool saved = pmSave.set(p, &err);
+
+            PreferencesManager pmReload(asioPrefsFile);
+            const auto reloaded = pmReload.get();
+            check(saved
+                      && reloaded.audioDeviceType == "ASIO"
+                      && reloaded.audioOutputDeviceName == "Focusrite USB ASIO"
+                      && reloaded.audioInputDeviceName == "Focusrite USB ASIO"
+                      && std::abs(reloaded.audioSampleRate - 96000.0) < 0.5
+                      && reloaded.audioBufferSize == 128,
+                  "Audio / ASIO Preferences: persists driver type, device name, sample rate & buffer size across restarts");
+
+            const auto status = engine.getAudioDeviceStatus();
+            juce::String panelErr;
+            const bool openedPanel = engine.openAsioControlPanel(&panelErr);
+            const auto captured = engine.captureAudioPreferences(reloaded);
+            check(std::isfinite(status.inputLatencyMs)
+                      && std::isfinite(status.outputLatencyMs)
+                      && std::isfinite(status.roundTripLatencyMs)
+                      && !openedPanel && panelErr.isNotEmpty()
+                      && captured.audioDeviceType == "ASIO",
+                  "AudioEngine ASIO Diagnostics: safe status readout, graceful offline Control Panel message & preference preservation");
+        }
     }
 
     sandbox.deleteRecursively();

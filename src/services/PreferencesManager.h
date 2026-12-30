@@ -15,6 +15,13 @@ struct AppPreferences
     int stretchCacheMaxSizeMb = 512;
     juce::String defaultProjectsRoot;
     juce::String ffmpegExecutablePath;
+
+    // Audio / ASIO hardware settings (persisted across launches)
+    juce::String audioDeviceType;         // e.g. "ASIO", "Windows Audio", "DirectSound", "ALSA"
+    juce::String audioOutputDeviceName;
+    juce::String audioInputDeviceName;
+    double audioSampleRate = 0.0;         // 0 = use device default
+    int audioBufferSize = 0;              // 0 = use device default
 };
 
 class PreferencesManager

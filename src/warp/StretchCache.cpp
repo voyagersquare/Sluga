@@ -227,47 +227,53 @@ public:
         if (isCancelled())
             return jobHasFinished;
 
-        // 1. Check in-memory cache first (another job may have just finished the same key)
-        if (auto memBuf = owner.lookupMemory(cacheKey))
+        try
         {
-            if (!isCancelled() && request.onReady)
-                request.onReady(memBuf, request.outputSampleRate, request.playerConfigHash, cacheKey);
-            return jobHasFinished;
-        }
-
-        // 2. Check on-disk cache
-        double diskSr = request.outputSampleRate;
-        if (auto diskBuf = owner.lookupDisk(cacheKey, diskSr))
-        {
-            if (std::abs(diskSr - request.outputSampleRate) <= 1.0)
+            // 1. Check in-memory cache first (another job may have just finished the same key)
+            if (auto memBuf = owner.lookupMemory(cacheKey))
             {
-                owner.insertMemory(cacheKey, diskBuf, diskSr);
                 if (!isCancelled() && request.onReady)
-                    request.onReady(diskBuf, diskSr, request.playerConfigHash, cacheKey);
+                    request.onReady(memBuf, request.outputSampleRate, request.playerConfigHash, cacheKey);
                 return jobHasFinished;
             }
+
+            // 2. Check on-disk cache
+            double diskSr = request.outputSampleRate;
+            if (auto diskBuf = owner.lookupDisk(cacheKey, diskSr))
+            {
+                if (std::abs(diskSr - request.outputSampleRate) <= 1.0)
+                {
+                    owner.insertMemory(cacheKey, diskBuf, diskSr);
+                    if (!isCancelled() && request.onReady)
+                        request.onReady(diskBuf, diskSr, request.playerConfigHash, cacheKey);
+                    return jobHasFinished;
+                }
+            }
+
+            if (isCancelled())
+                return jobHasFinished;
+
+            // 3. Render fresh HQ offline buffer
+            auto rendered = StretchCache::renderHqBufferSync(
+                request.clipConfig,
+                request.tempoMap,
+                request.outputSampleRate,
+                cancelFlag.get(),
+                &owner.shuttingDownAtomic);
+
+            if (!rendered || rendered->getNumSamples() <= 0 || isCancelled())
+                return jobHasFinished;
+
+            owner.completedRendersAtomic.fetch_add(1, std::memory_order_relaxed);
+            owner.insertMemory(cacheKey, rendered, request.outputSampleRate);
+            owner.writeDiskEntry(cacheKey, *rendered, request.outputSampleRate);
+
+            if (!isCancelled() && request.onReady)
+                request.onReady(rendered, request.outputSampleRate, request.playerConfigHash, cacheKey);
         }
-
-        if (isCancelled())
-            return jobHasFinished;
-
-        // 3. Render fresh HQ offline buffer
-        auto rendered = StretchCache::renderHqBufferSync(
-            request.clipConfig,
-            request.tempoMap,
-            request.outputSampleRate,
-            cancelFlag.get(),
-            &owner.shuttingDownAtomic);
-
-        if (!rendered || rendered->getNumSamples() <= 0 || isCancelled())
-            return jobHasFinished;
-
-        owner.completedRendersAtomic.fetch_add(1, std::memory_order_relaxed);
-        owner.insertMemory(cacheKey, rendered, request.outputSampleRate);
-        owner.writeDiskEntry(cacheKey, *rendered, request.outputSampleRate);
-
-        if (!isCancelled() && request.onReady)
-            request.onReady(rendered, request.outputSampleRate, request.playerConfigHash, cacheKey);
+        catch (...)
+        {
+        }
 
         return jobHasFinished;
     }

@@ -281,7 +281,7 @@ void TextureEngine::pushOneInputFrame(const float* const* inputChannels, int idx
 
 void TextureEngine::readRingSample(double pos, double rate, float& outL, float& outR) const noexcept
 {
-    if (pos < 0.0 || ringWritePos <= 0)
+    if (!std::isfinite(pos) || pos < 0.0 || ringWritePos <= 0 || ringCapacity <= 0)
     {
         outL = 0.0f;
         outR = 0.0f;

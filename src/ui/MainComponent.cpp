@@ -123,9 +123,10 @@ MainComponent::MainComponent(bool startAudioHardware)
 
     if (startAudioHardware)
     {
-        const auto err = audioEngine.initializeAudioDevice();
+        const auto savedPrefs = fileController.getPreferencesManager().get();
+        const auto err = audioEngine.initializeAudioDevice(&savedPrefs);
         if (err.isNotEmpty())
-            infoViewText = "Audio notice: " + err + " (Open Studio -> Audio Settings to configure WASAPI/ASIO)";
+            infoViewText = "Audio notice: " + err + " (Otvori File -> Audio / ASIO Settings... za konfiguraciju ASIO/WASAPI)";
     }
 
     addAndMakeVisible(transportBar);
@@ -633,7 +634,7 @@ void MainComponent::showEditMenu()
 void MainComponent::showStudioMenu()
 {
     juce::PopupMenu m;
-    m.addItem(1, "Audio & MIDI Device Settings (WASAPI / ASIO / ALSA)...");
+    m.addItem(1, "Audio / ASIO & MIDI Settings...\tCtrl+Alt+,");
     m.addItem(2, "Scan VST3 Plugin Folders");
     m.addSeparator();
     m.addItem(3, "Load Studio Demo Session");
@@ -667,18 +668,7 @@ void MainComponent::showStudioMenu()
 
 void MainComponent::openAudioSettingsDialog()
 {
-    auto* selector = new juce::AudioDeviceSelectorComponent(
-        audioEngine.getDeviceManager(), 0, 2, 0, 2, true, false, true, false);
-    selector->setSize(520, 420);
-
-    juce::DialogWindow::LaunchOptions opts;
-    opts.content.setOwned(selector);
-    opts.dialogTitle = "Sluga Studio - Audio & MIDI Settings";
-    opts.dialogBackgroundColour = theme::bgPanel;
-    opts.escapeKeyTriggersCloseButton = true;
-    opts.useNativeTitleBar = true;
-    opts.resizable = false;
-    opts.launchAsync();
+    fileController.actionAudioAsioSettings();
 }
 
 // =============================================================================

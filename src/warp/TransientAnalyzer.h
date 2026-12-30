@@ -59,6 +59,20 @@ public:
     // Extracts only sample positions of transients above sensitivity threshold (for BeatsEngine).
     static std::vector<int64_t> extractTransientSamples(const AnalysisSummary& summary);
 
+    // Snaps a user double-click position to the nearest clean acoustic attack onset / zero-crossing
+    // inside +-searchWindowMs (returns clamped approxSample on silence or tiny clips).
+    static int64_t refineManualTransientSample(const juce::AudioBuffer<float>& buffer,
+                                               double sampleRate,
+                                               int64_t approxSample,
+                                               double searchWindowMs = 10.0) noexcept;
+
+    // Merges freshly detected auto-transients with existing manually created transients (userCreated == true)
+    // so adjusting Sensitivity or re-analyzing never deletes user-placed transients.
+    static std::vector<TransientCandidate> mergeManualTransients(std::vector<TransientCandidate> autoTransients,
+                                                                 const std::vector<TransientCandidate>& existingTransients,
+                                                                 double sampleRate,
+                                                                 double mergeGapMs = 12.0);
+
 private:
     struct OnsetFeatureTrack
     {

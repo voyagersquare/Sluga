@@ -263,6 +263,9 @@ void RePitchEngine::advanceCursorOneOutputSample() noexcept
 
 void RePitchEngine::synthesizeSamplePolyphase(float* const* outputChannels, int outIndex) noexcept
 {
+    if (outputChannels == nullptr)
+        return;
+
     // Exact bit-identical bypass when running at unity speed aligned on integer sample boundary
     if (std::abs(currentSpeed - 1.0) < 1e-9 && std::abs(targetSpeed - 1.0) < 1e-9 && readFrac < 1e-12)
     {
@@ -270,7 +273,7 @@ void RePitchEngine::synthesizeSamplePolyphase(float* const* outputChannels, int 
         for (int ch = 0; ch < numChannels; ++ch)
         {
             if (outputChannels[ch] != nullptr)
-                outputChannels[ch][outIndex] = (readIndex >= 0) ? ringBuffers[static_cast<size_t>(ch)][slot] : 0.0f;
+                outputChannels[ch][outIndex] = (readIndex >= 0 && readIndex < ringWritePos) ? ringBuffers[static_cast<size_t>(ch)][slot] : 0.0f;
         }
         return;
     }
@@ -351,6 +354,9 @@ void RePitchEngine::synthesizeSamplePolyphase(float* const* outputChannels, int 
 
 void RePitchEngine::synthesizeSampleDynamicAA(float* const* outputChannels, int outIndex, double cutoff, int halfWidth) noexcept
 {
+    if (outputChannels == nullptr || kaiserTable.size() < 2 || sincTable.size() < 2)
+        return;
+
     const int kMin = -halfWidth + 1;
     const int kMax = halfWidth;
     const float fReadFrac = static_cast<float>(readFrac);

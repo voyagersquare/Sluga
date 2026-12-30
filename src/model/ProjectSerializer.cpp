@@ -85,6 +85,21 @@ juce::var serializeClip(const Clip& c, const juce::File& relativeBaseDir)
         obj->setProperty("warpMap", juce::var(wmObj));
     }
 
+    if (!c.analysisSummary.transients.empty())
+    {
+        juce::Array<juce::var> trArr;
+        for (const auto& tr : c.analysisSummary.transients)
+        {
+            auto* tObj = new juce::DynamicObject();
+            tObj->setProperty("s", static_cast<juce::int64>(tr.samplePosition));
+            tObj->setProperty("st", tr.strength);
+            if (tr.userCreated)
+                tObj->setProperty("u", true);
+            trArr.add(juce::var(tObj));
+        }
+        obj->setProperty("transients", trArr);
+    }
+
     return juce::var(obj);
 }
 
@@ -165,6 +180,20 @@ Clip deserializeClip(const juce::var& v)
             c.warpMap.setMarkers(markers, sr, nomBpm, false);
             c.warpMap.setBoundsLocked(locked, false);
         }
+    }
+
+    if (auto* trArr = v.getProperty("transients", {}).getArray())
+    {
+        for (const auto& item : *trArr)
+        {
+            TransientCandidate tc;
+            tc.samplePosition = std::max<int64_t>(0, static_cast<int64_t>(static_cast<juce::int64>(item.getProperty("s", 0))));
+            tc.strength = std::clamp(static_cast<float>(item.getProperty("st", 1.0)), 0.0f, 1.0f);
+            tc.userCreated = static_cast<bool>(item.getProperty("u", false));
+            c.analysisSummary.transients.push_back(tc);
+        }
+        std::sort(c.analysisSummary.transients.begin(), c.analysisSummary.transients.end(),
+                  [](const TransientCandidate& a, const TransientCandidate& b) { return a.samplePosition < b.samplePosition; });
     }
 
     return c;

@@ -183,6 +183,9 @@ double WarpMap::segmentSlopeBeatsPerSample(size_t leftIndex) const noexcept
 
 double WarpMap::sourceToBeat(double sourceSample) const noexcept
 {
+    if (!std::isfinite(sourceSample))
+        return markers.empty() ? 0.0 : markers.front().beatPosition;
+
     if (markers.empty())
         return sourceSample / nominalSamplesPerBeat();
 
@@ -212,12 +215,18 @@ double WarpMap::sourceToBeat(double sourceSample) const noexcept
     const double s1 = static_cast<double>(markers[idx + 1].sourceSample);
     const double b0 = markers[idx].beatPosition;
     const double b1 = markers[idx + 1].beatPosition;
-    const double t = (sourceSample - s0) / (s1 - s0);
+    const double denom = s1 - s0;
+    if (denom <= 0.0)
+        return b0;
+    const double t = (sourceSample - s0) / denom;
     return b0 + t * (b1 - b0);
 }
 
 double WarpMap::beatToSource(double beatPosition) const noexcept
 {
+    if (!std::isfinite(beatPosition))
+        return markers.empty() ? 0.0 : static_cast<double>(markers.front().sourceSample);
+
     if (markers.empty())
         return beatPosition * nominalSamplesPerBeat();
 
@@ -247,18 +256,25 @@ double WarpMap::beatToSource(double beatPosition) const noexcept
     const double s1 = static_cast<double>(markers[idx + 1].sourceSample);
     const double b0 = markers[idx].beatPosition;
     const double b1 = markers[idx + 1].beatPosition;
-    const double t = (beatPosition - b0) / (b1 - b0);
+    const double denom = b1 - b0;
+    if (denom <= 0.0)
+        return s0;
+    const double t = (beatPosition - b0) / denom;
     return s0 + t * (s1 - s0);
 }
 
 int64_t WarpMap::beatToSourceRounded(double beatPosition) const noexcept
 {
-    return static_cast<int64_t>(std::llround(beatToSource(beatPosition)));
+    const double s = beatToSource(beatPosition);
+    if (!std::isfinite(s))
+        return 0;
+    const double clamped = std::clamp(s, -4.0e15, 4.0e15);
+    return static_cast<int64_t>(std::llround(clamped));
 }
 
 double WarpMap::localSourceBpmAtSource(double sourceSample) const noexcept
 {
-    if (markers.size() < 2)
+    if (markers.size() < 2 || !std::isfinite(sourceSample))
         return nominalBpm;
 
     size_t idx = 0;
@@ -278,7 +294,8 @@ double WarpMap::localSourceBpmAtSource(double sourceSample) const noexcept
     }
 
     const double slopeBeatsPerSample = segmentSlopeBeatsPerSample(idx);
-    return slopeBeatsPerSample * sourceSampleRate * 60.0;
+    const double bpm = slopeBeatsPerSample * sourceSampleRate * 60.0;
+    return std::isfinite(bpm) && bpm > 0.0 ? bpm : nominalBpm;
 }
 
 double WarpMap::localTimeRatioAtSource(double sourceSample, double targetProjectBpm) const noexcept
@@ -305,6 +322,18 @@ std::optional<size_t> WarpMap::addMarkerAtSource(int64_t sourceSample, bool push
 
     const double beat = sourceToBeat(static_cast<double>(sourceSample));
     return addMarker(sourceSample, beat, pushUndo);
+}
+
+std::optional<size_t> WarpMap::ensureMarkerAtSource(int64_t sourceSample, int64_t mergeToleranceSamples, bool pushUndo)
+{
+    if (sourceSample < 0)
+        return std::nullopt;
+
+    const int64_t tol = std::max<int64_t>(0, mergeToleranceSamples);
+    if (auto existing = findNearestMarkerBySource(sourceSample, tol))
+        return existing;
+
+    return addMarkerAtSource(sourceSample, pushUndo);
 }
 
 std::optional<size_t> WarpMap::addMarker(int64_t sourceSample, double beatPosition, bool pushUndo)
@@ -401,6 +430,22 @@ bool WarpMap::moveMarkerSource(size_t index, int64_t newSourceSample, bool pushU
 
     markers[index].sourceSample = clamped;
     return true;
+}
+
+bool WarpMap::resetMarkerBeatToLinear(size_t index, bool pushUndo)
+{
+    if (index == 0 || index + 1 >= markers.size() || isMarkerLocked(index))
+        return false;
+
+    const auto& prev = markers[index - 1];
+    const auto& next = markers[index + 1];
+    const double ds = static_cast<double>(next.sourceSample - prev.sourceSample);
+    if (ds <= 0.0)
+        return false;
+
+    const double frac = static_cast<double>(markers[index].sourceSample - prev.sourceSample) / ds;
+    const double linearBeat = prev.beatPosition + frac * (next.beatPosition - prev.beatPosition);
+    return moveMarkerBeat(index, linearBeat, 0.0, pushUndo);
 }
 
 bool WarpMap::removeMarker(size_t index, bool pushUndo)

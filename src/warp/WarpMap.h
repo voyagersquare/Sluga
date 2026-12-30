@@ -67,6 +67,8 @@ public:
     // Marker editing operations (moving a single marker only alters the two adjacent segments)
     // Adds a marker at sourceSample using its current interpolated beatPosition (e.g. promoting a transient).
     std::optional<size_t> addMarkerAtSource(int64_t sourceSample, bool pushUndo = true);
+    // Returns an existing marker within mergeToleranceSamples, or inserts a new marker at sourceSample.
+    std::optional<size_t> ensureMarkerAtSource(int64_t sourceSample, int64_t mergeToleranceSamples, bool pushUndo = true);
     // Adds an explicit (sourceSample, beatPosition) pair if strictly monotonic relative to neighbors.
     std::optional<size_t> addMarker(int64_t sourceSample, double beatPosition, bool pushUndo = true);
 
@@ -77,6 +79,9 @@ public:
     // Slides the underlying waveform under a fixed beat marker (modifier-drag workflow).
     // Clamped strictly between previous and next marker sourceSample.
     bool moveMarkerSource(size_t index, int64_t newSourceSample, bool pushUndo = true);
+
+    // Resets an interior unlocked marker's beat position to linear interpolation between its immediate neighbors.
+    bool resetMarkerBeatToLinear(size_t index, bool pushUndo = true);
 
     // Removes marker at index (respects locked bounds and keeps >= 1 marker, or >= 2 when locked).
     bool removeMarker(size_t index, bool pushUndo = true);
