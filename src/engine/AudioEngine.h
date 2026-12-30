@@ -1,0 +1,219 @@
+#pragma once
+
+#include "dsp/Effects.h"
+#include "dsp/Instruments.h"
+#include "engine/PluginHost.h"
+#include "model/DawModel.h"
+
+#include <juce_audio_devices/juce_audio_devices.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_dsp/juce_dsp.h>
+
+#include <array>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace sluga
+{
+
+struct MeterSnapshot
+{
+    float peakL = 0.0f;
+    float peakR = 0.0f;
+    float rmsL = 0.0f;
+    float rmsR = 0.0f;
+    float compGrDb = 0.0f;
+};
+
+struct EngineTelemetry
+{
+    bool playing = false;
+    bool recording = false;
+    double playheadBeat = 0.0;
+    double sampleRate = 48000.0;
+    int bufferSize = 512;
+    float cpuLoad = 0.0f;
+    MeterSnapshot masterMeter;
+    float limiterGrDb = 0.0f;
+    std::vector<MeterSnapshot> trackMeters;
+    juce::String activeDeviceName;
+};
+
+class AudioEngine : public juce::AudioIODeviceCallback,
+                    public juce::MidiInputCallback
+{
+public:
+    static constexpr int kFftOrder = 9; // 512 points
+    static constexpr int kFftSize = 1 << kFftOrder;
+
+    AudioEngine();
+    ~AudioEngine() override;
+
+    // Audio hardware initialization (safe to skip in headless tests)
+    juce::String initializeAudioDevice();
+    void shutdownAudioDevice();
+    void prepareOffline(double sampleRate, int blockSize);
+
+    juce::AudioDeviceManager& getDeviceManager() { return deviceManager; }
+    PluginHost& getPluginHost() { return pluginHost; }
+
+    // Thread-safe project access & mutations
+    Project getProjectCopy() const;
+    void setProject(const Project& newProject, bool pushUndo = true);
+    void mutateProject(const std::function<void(Project&)>& mutator, bool pushUndo = true);
+
+    bool undo();
+    bool redo();
+    bool canUndo() const;
+    bool canRedo() const;
+
+    // Transport Controls
+    void play();
+    void stop();
+    void togglePlay();
+    void toggleRecord();
+    void returnToZero();
+    void setPlayheadBeat(double beat);
+    double getPlayheadBeat() const { return playheadBeatAtomic.load(std::memory_order_relaxed); }
+    bool isPlaying() const { return playingAtomic.load(std::memory_order_relaxed); }
+    bool isRecording() const { return recordingAtomic.load(std::memory_order_relaxed); }
+
+    // Session Clip Launcher (Ableton Live 12 workflow)
+    void launchSessionClip(int trackIndex, int sceneIndex);
+    void stopSessionTrack(int trackIndex);
+    void launchScene(int sceneIndex);
+    void stopAllSessionClips();
+    void printSceneToArrangement(int sceneIndex, double targetBeat);
+
+    // Live MIDI / Auditioning (QWERTY keyboard, Piano Roll click, Chord Assistant audition)
+    void setSelectedTrackIndex(int idx);
+    int getSelectedTrackIndex() const { return selectedTrackIndexAtomic.load(std::memory_order_relaxed); }
+    void sendLiveNoteOn(int trackIndex, int midiNote, float velocity);
+    void sendLiveNoteOff(int trackIndex, int midiNote);
+    void auditionChord(int trackIndex, const std::vector<int>& midiNotes, float velocity = 0.8f);
+
+    // Audio file I/O
+    bool loadAudioFile(const juce::File& file, AudioBufferData& outData, juce::String* errorMsg = nullptr);
+    bool importAudioFileToTrack(const juce::File& file, int trackIndex, double startBeat, juce::String* errorMsg = nullptr);
+    bool exportMasterWav(const juce::File& destFile, double startBeat, double endBeat,
+                         double exportSampleRate = 48000.0, juce::String* errorMsg = nullptr);
+
+    // Offline / deterministic rendering (used by WAV export and C++ unit tests)
+    void renderBlock(const float* const* inputChannelData, int numInputChannels,
+                     float* const* outputChannelData, int numOutputChannels,
+                     int numSamples, bool offlineMode = false);
+
+    // Real-time UI Telemetry & FFT Spectrum
+    EngineTelemetry getTelemetry() const;
+    void copySpectrumMagnitudes(std::array<float, kFftSize / 2>& outMagnitudes) const;
+
+    // AudioIODeviceCallback
+    void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
+                                          int numInputChannels,
+                                          float* const* outputChannelData,
+                                          int numOutputChannels,
+                                          int numSamples,
+                                          const juce::AudioIODeviceCallbackContext& context) override;
+    void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
+    void audioDeviceStopped() override;
+
+    // MidiInputCallback
+    void handleIncomingMidiMessage(juce::MidiInput* source, const juce::MidiMessage& message) override;
+
+private:
+    struct TrackRuntime
+    {
+        SlugaPolySynth polySynth;
+        ImpactDrumRack drumRack;
+        FenderAmpSim fenderAmp;
+        ParametricEQ eq;
+        StudioCompressor compressor;
+        StudioVerb verb;
+        StereoDelay delay;
+
+        double sessionPlayBeat = 0.0;
+        std::array<bool, 128> activeNotes {};
+        float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
+
+        void prepare(double sr, int blockSize);
+        void resetAllNotes();
+    };
+
+    struct LiveMidiEvent
+    {
+        int trackIndex = 0;
+        int pitch = 60;
+        float velocity = 0.8f;
+        bool isNoteOn = true;
+    };
+
+    void ensureRuntimeCount(size_t count);
+    void drainLiveMidiQueue();
+    void renderMetronome(juce::AudioBuffer<float>& masterBuf, double blockStartBeat, double blockEndBeat,
+                         const Project& p, int numSamples);
+    void finishRecordingCommit();
+    void pushSpectrumSamples(const float* left, const float* right, int numSamples);
+
+    juce::AudioDeviceManager deviceManager;
+    juce::AudioFormatManager formatManager;
+    PluginHost pluginHost;
+
+    mutable juce::CriticalSection projectLock;
+    Project project;
+    ProjectHistory history;
+
+    std::vector<std::unique_ptr<TrackRuntime>> runtimes;
+    StudioVerb returnAVerb;
+    StereoDelay returnBDelay;
+    MasterLimiter masterLimiter;
+
+    // Scratch buffers (preallocated in prepare)
+    juce::AudioBuffer<float> trackScratch;
+    juce::AudioBuffer<float> sendABuffer;
+    juce::AudioBuffer<float> sendBBuffer;
+    juce::AudioBuffer<float> masterScratch;
+
+    // Live MIDI FIFO protected by tiny spinlock
+    juce::SpinLock midiQueueLock;
+    std::vector<LiveMidiEvent> pendingMidiEvents;
+
+    // Metronome synth state
+    double metroPhase = 0.0;
+    float metroEnv = 0.0f;
+    float metroFreq = 1000.0f;
+    int lastMetroStep = -1;
+    ImpactDrumRack metroDrumRack;
+
+    // Live Audio Recording buffer (up to 5 minutes at 48kHz stereo, grown on demand on start)
+    bool recordingActiveInternal = false;
+    int recordTrackIndex = -1;
+    double recordStartBeat = 0.0;
+    std::vector<float> recLeft;
+    std::vector<float> recRight;
+
+    // Transport atomics
+    std::atomic<bool> playingAtomic { false };
+    std::atomic<bool> recordingAtomic { false };
+    std::atomic<double> playheadBeatAtomic { 0.0 };
+    std::atomic<int> selectedTrackIndexAtomic { 0 };
+    std::atomic<float> masterPeakL { 0.0f }, masterPeakR { 0.0f }, masterRmsL { 0.0f }, masterRmsR { 0.0f };
+    std::atomic<float> cpuLoadAtomic { 0.0f };
+
+    double currentSampleRate = 48000.0;
+    int currentBlockSize = 512;
+    bool wasPlayingPrevBlock = false;
+    bool audioDeviceStarted = false;
+
+    // FFT Spectrum ring buffer
+    juce::dsp::FFT forwardFft { kFftOrder };
+    juce::dsp::WindowingFunction<float> fftWindow { kFftSize, juce::dsp::WindowingFunction<float>::hann };
+    std::array<float, kFftSize> fftFifo {};
+    int fftFifoIndex = 0;
+    mutable juce::SpinLock fftLock;
+    std::array<float, kFftSize / 2> spectrumBins {};
+};
+
+} // namespace sluga

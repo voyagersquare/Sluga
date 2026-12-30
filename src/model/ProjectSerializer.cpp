@@ -1,0 +1,399 @@
+#include "model/ProjectSerializer.h"
+
+namespace sluga
+{
+
+namespace
+{
+
+juce::var serializeClip(const Clip& c)
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("id", c.id);
+    obj->setProperty("name", c.name);
+    obj->setProperty("type", static_cast<int>(c.type));
+    obj->setProperty("startBeat", c.startBeat);
+    obj->setProperty("lengthBeats", c.lengthBeats);
+    obj->setProperty("loopLengthBeats", c.loopLengthBeats);
+    obj->setProperty("looping", c.looping);
+    obj->setProperty("muted", c.muted);
+    obj->setProperty("colour", c.colour.toString());
+    obj->setProperty("gainDb", c.gainDb);
+    obj->setProperty("fadeInBeats", c.fadeInBeats);
+    obj->setProperty("fadeOutBeats", c.fadeOutBeats);
+    obj->setProperty("audioFilePath", c.audio.sourceFilePath);
+
+    juce::Array<juce::var> notesArr;
+    for (const auto& n : c.notes)
+    {
+        auto* nObj = new juce::DynamicObject();
+        nObj->setProperty("s", n.startBeat);
+        nObj->setProperty("l", n.lengthBeats);
+        nObj->setProperty("p", n.pitch);
+        nObj->setProperty("v", n.velocity);
+        nObj->setProperty("pr", n.probability);
+        notesArr.add(juce::var(nObj));
+    }
+    obj->setProperty("notes", notesArr);
+    return juce::var(obj);
+}
+
+Clip deserializeClip(const juce::var& v)
+{
+    Clip c;
+    c.id = v.getProperty("id", makeUniqueId("clip")).toString();
+    c.name = v.getProperty("name", "Clip").toString();
+    c.type = static_cast<ClipType>(static_cast<int>(v.getProperty("type", 0)));
+    c.startBeat = static_cast<double>(v.getProperty("startBeat", 0.0));
+    c.lengthBeats = static_cast<double>(v.getProperty("lengthBeats", 4.0));
+    c.loopLengthBeats = static_cast<double>(v.getProperty("loopLengthBeats", c.lengthBeats));
+    c.looping = static_cast<bool>(v.getProperty("looping", true));
+    c.muted = static_cast<bool>(v.getProperty("muted", false));
+    c.colour = juce::Colour::fromString(v.getProperty("colour", "ff38bdf8").toString());
+    c.gainDb = static_cast<float>(v.getProperty("gainDb", 0.0));
+    c.fadeInBeats = static_cast<double>(v.getProperty("fadeInBeats", 0.0));
+    c.fadeOutBeats = static_cast<double>(v.getProperty("fadeOutBeats", 0.0));
+    c.audio.sourceFilePath = v.getProperty("audioFilePath", "").toString();
+
+    if (auto* arr = v.getProperty("notes", {}).getArray())
+    {
+        for (const auto& item : *arr)
+        {
+            MidiNote n;
+            n.startBeat = static_cast<double>(item.getProperty("s", 0.0));
+            n.lengthBeats = static_cast<double>(item.getProperty("l", 0.5));
+            n.pitch = static_cast<int>(item.getProperty("p", 60));
+            n.velocity = static_cast<float>(item.getProperty("v", 0.85));
+            n.probability = static_cast<float>(item.getProperty("pr", 1.0));
+            c.notes.push_back(n);
+        }
+    }
+    return c;
+}
+
+juce::var serializeDevice(const DeviceState& d)
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("id", d.id);
+    obj->setProperty("name", d.name);
+    obj->setProperty("type", static_cast<int>(d.type));
+    obj->setProperty("bypassed", d.bypassed);
+    obj->setProperty("presetIndex", d.presetIndex);
+    obj->setProperty("pluginIdentifier", d.pluginIdentifier);
+
+    auto* pObj = new juce::DynamicObject();
+    for (const auto& [k, val] : d.params)
+        pObj->setProperty(k, val);
+    obj->setProperty("params", juce::var(pObj));
+    return juce::var(obj);
+}
+
+DeviceState deserializeDevice(const juce::var& v)
+{
+    const auto type = static_cast<DeviceType>(static_cast<int>(v.getProperty("type", 0)));
+    DeviceState d = DeviceState::makeDefault(type);
+    d.id = v.getProperty("id", d.id).toString();
+    d.name = v.getProperty("name", d.name).toString();
+    d.bypassed = static_cast<bool>(v.getProperty("bypassed", false));
+    d.presetIndex = static_cast<int>(v.getProperty("presetIndex", 0));
+    d.pluginIdentifier = v.getProperty("pluginIdentifier", "").toString();
+
+    if (auto* pObj = v.getProperty("params", {}).getDynamicObject())
+    {
+        for (const auto& prop : pObj->getProperties())
+            d.params[prop.name.toString()] = static_cast<float>(prop.value);
+    }
+    return d;
+}
+
+} // namespace
+
+juce::String ProjectSerializer::toJson(const Project& p)
+{
+    auto* root = new juce::DynamicObject();
+    root->setProperty("format", "sluga-project");
+    root->setProperty("version", 1);
+    root->setProperty("title", p.title);
+    root->setProperty("bpm", p.bpm);
+    root->setProperty("timeSigNum", p.timeSigNumerator);
+    root->setProperty("timeSigDen", p.timeSigDenominator);
+    root->setProperty("keyRoot", p.keyRoot);
+    root->setProperty("keyScale", static_cast<int>(p.keyScale));
+    root->setProperty("loopEnabled", p.loopEnabled);
+    root->setProperty("loopStartBeat", p.loopStartBeat);
+    root->setProperty("loopEndBeat", p.loopEndBeat);
+    root->setProperty("metronomeEnabled", p.metronomeEnabled);
+    root->setProperty("metronomeMode", static_cast<int>(p.metronomeMode));
+    root->setProperty("metronomeGain", p.metronomeGain);
+    root->setProperty("launchQuantize", static_cast<int>(p.launchQuantize));
+    root->setProperty("masterVolumeDb", p.masterVolumeDb);
+    root->setProperty("masterLimiterEnabled", p.masterLimiterEnabled);
+    root->setProperty("dimSoloEnabled", p.dimSoloEnabled);
+    root->setProperty("returnAVerbDb", p.returnAVerbDb);
+    root->setProperty("returnBDelayDb", p.returnBDelayDb);
+
+    juce::Array<juce::var> scenesArr;
+    for (const auto& s : p.sceneNames)
+        scenesArr.add(s);
+    root->setProperty("sceneNames", scenesArr);
+
+    juce::Array<juce::var> markersArr;
+    for (const auto& m : p.markers)
+    {
+        auto* mObj = new juce::DynamicObject();
+        mObj->setProperty("beat", m.beat);
+        mObj->setProperty("name", m.name);
+        mObj->setProperty("colour", m.colour.toString());
+        markersArr.add(juce::var(mObj));
+    }
+    root->setProperty("markers", markersArr);
+
+    juce::Array<juce::var> chordsArr;
+    for (const auto& ch : p.chordTrack)
+    {
+        auto* cObj = new juce::DynamicObject();
+        cObj->setProperty("startBeat", ch.startBeat);
+        cObj->setProperty("lengthBeats", ch.lengthBeats);
+        cObj->setProperty("symbol", ch.symbol);
+        juce::Array<juce::var> notes;
+        for (int n : ch.midiNotes)
+            notes.add(n);
+        cObj->setProperty("notes", notes);
+        chordsArr.add(juce::var(cObj));
+    }
+    root->setProperty("chordTrack", chordsArr);
+
+    juce::Array<juce::var> tracksArr;
+    for (const auto& t : p.tracks)
+    {
+        auto* tObj = new juce::DynamicObject();
+        tObj->setProperty("id", t.id);
+        tObj->setProperty("name", t.name);
+        tObj->setProperty("type", static_cast<int>(t.type));
+        tObj->setProperty("colour", t.colour.toString());
+        tObj->setProperty("volumeDb", t.volumeDb);
+        tObj->setProperty("trimDb", t.trimDb);
+        tObj->setProperty("pan", t.pan);
+        tObj->setProperty("sendADb", t.sendADb);
+        tObj->setProperty("sendBDb", t.sendBDb);
+        tObj->setProperty("muted", t.muted);
+        tObj->setProperty("soloed", t.soloed);
+        tObj->setProperty("armed", t.armed);
+        tObj->setProperty("monitorInput", t.monitorInput);
+        tObj->setProperty("showAutomation", t.showAutomation);
+
+        juce::Array<juce::var> devArr;
+        for (const auto& d : t.devices)
+            devArr.add(serializeDevice(d));
+        tObj->setProperty("devices", devArr);
+
+        juce::Array<juce::var> arrClips;
+        for (const auto& c : t.arrangementClips)
+            arrClips.add(serializeClip(c));
+        tObj->setProperty("arrangementClips", arrClips);
+
+        juce::Array<juce::var> sessClips;
+        for (int s = 0; s < kNumSessionScenes; ++s)
+        {
+            if (t.sessionClips[static_cast<size_t>(s)].has_value())
+                sessClips.add(serializeClip(*t.sessionClips[static_cast<size_t>(s)]));
+            else
+                sessClips.add(juce::var());
+        }
+        tObj->setProperty("sessionClips", sessClips);
+
+        auto* autoObj = new juce::DynamicObject();
+        autoObj->setProperty("enabled", t.volumeAutomation.enabled);
+        juce::Array<juce::var> pts;
+        for (const auto& pt : t.volumeAutomation.points)
+        {
+            auto* pObj = new juce::DynamicObject();
+            pObj->setProperty("b", pt.beat);
+            pObj->setProperty("v", pt.value);
+            pts.add(juce::var(pObj));
+        }
+        autoObj->setProperty("points", pts);
+        tObj->setProperty("volumeAutomation", juce::var(autoObj));
+
+        auto* patObj = new juce::DynamicObject();
+        patObj->setProperty("swing", t.stepPattern.swing);
+        patObj->setProperty("kitIndex", t.stepPattern.kitIndex);
+        juce::Array<juce::var> rows;
+        for (int r = 0; r < kNumDrumRows; ++r)
+        {
+            juce::Array<juce::var> row;
+            for (int s = 0; s < kNumStepSeqSteps; ++s)
+                row.add(t.stepPattern.steps[static_cast<size_t>(r)][static_cast<size_t>(s)]);
+            rows.add(row);
+        }
+        patObj->setProperty("steps", rows);
+        tObj->setProperty("stepPattern", juce::var(patObj));
+
+        tracksArr.add(juce::var(tObj));
+    }
+    root->setProperty("tracks", tracksArr);
+
+    return juce::JSON::toString(juce::var(root), false);
+}
+
+bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProject, juce::String* errorMessage)
+{
+    juce::var parsed;
+    const auto res = juce::JSON::parse(jsonText, parsed);
+    if (res.failed() || !parsed.isObject())
+    {
+        if (errorMessage)
+            *errorMessage = res.getErrorMessage();
+        return false;
+    }
+
+    Project p;
+    p.title = parsed.getProperty("title", "Sluga Project").toString();
+    p.bpm = std::clamp(static_cast<double>(parsed.getProperty("bpm", 120.0)), 40.0, 260.0);
+    p.timeSigNumerator = std::clamp(static_cast<int>(parsed.getProperty("timeSigNum", 4)), 2, 12);
+    p.timeSigDenominator = static_cast<int>(parsed.getProperty("timeSigDen", 4));
+    p.keyRoot = static_cast<int>(parsed.getProperty("keyRoot", 0)) % 12;
+    p.keyScale = static_cast<ScaleType>(static_cast<int>(parsed.getProperty("keyScale", 1)));
+    p.loopEnabled = static_cast<bool>(parsed.getProperty("loopEnabled", true));
+    p.loopStartBeat = static_cast<double>(parsed.getProperty("loopStartBeat", 0.0));
+    p.loopEndBeat = std::max(p.loopStartBeat + 1.0, static_cast<double>(parsed.getProperty("loopEndBeat", 16.0)));
+    p.metronomeEnabled = static_cast<bool>(parsed.getProperty("metronomeEnabled", false));
+    p.metronomeMode = static_cast<MetronomeMode>(static_cast<int>(parsed.getProperty("metronomeMode", 1)));
+    p.metronomeGain = static_cast<float>(parsed.getProperty("metronomeGain", 0.55));
+    p.launchQuantize = static_cast<LaunchQuantize>(static_cast<int>(parsed.getProperty("launchQuantize", 2)));
+    p.masterVolumeDb = static_cast<float>(parsed.getProperty("masterVolumeDb", -1.0));
+    p.masterLimiterEnabled = static_cast<bool>(parsed.getProperty("masterLimiterEnabled", true));
+    p.dimSoloEnabled = static_cast<bool>(parsed.getProperty("dimSoloEnabled", true));
+    p.returnAVerbDb = static_cast<float>(parsed.getProperty("returnAVerbDb", -5.0));
+    p.returnBDelayDb = static_cast<float>(parsed.getProperty("returnBDelayDb", -8.0));
+
+    if (auto* scenesArr = parsed.getProperty("sceneNames", {}).getArray())
+    {
+        for (int i = 0; i < std::min(kNumSessionScenes, scenesArr->size()); ++i)
+            p.sceneNames[static_cast<size_t>(i)] = (*scenesArr)[i].toString();
+    }
+
+    if (auto* markersArr = parsed.getProperty("markers", {}).getArray())
+    {
+        for (const auto& m : *markersArr)
+        {
+            p.markers.push_back({
+                static_cast<double>(m.getProperty("beat", 0.0)),
+                m.getProperty("name", "Marker").toString(),
+                juce::Colour::fromString(m.getProperty("colour", "fff59e0b").toString())
+            });
+        }
+    }
+
+    if (auto* chordsArr = parsed.getProperty("chordTrack", {}).getArray())
+    {
+        for (const auto& ch : *chordsArr)
+        {
+            ChordEvent ev;
+            ev.startBeat = static_cast<double>(ch.getProperty("startBeat", 0.0));
+            ev.lengthBeats = static_cast<double>(ch.getProperty("lengthBeats", 4.0));
+            ev.symbol = ch.getProperty("symbol", "Cm").toString();
+            if (auto* nArr = ch.getProperty("notes", {}).getArray())
+                for (const auto& nv : *nArr)
+                    ev.midiNotes.push_back(static_cast<int>(nv));
+            p.chordTrack.push_back(std::move(ev));
+        }
+    }
+
+    if (auto* tracksArr = parsed.getProperty("tracks", {}).getArray())
+    {
+        for (const auto& tv : *tracksArr)
+        {
+            Track t;
+            t.id = tv.getProperty("id", makeUniqueId("trk")).toString();
+            t.name = tv.getProperty("name", "Track").toString();
+            t.type = static_cast<TrackType>(static_cast<int>(tv.getProperty("type", 0)));
+            t.colour = juce::Colour::fromString(tv.getProperty("colour", "ff38bdf8").toString());
+            t.volumeDb = static_cast<float>(tv.getProperty("volumeDb", 0.0));
+            t.trimDb = static_cast<float>(tv.getProperty("trimDb", 0.0));
+            t.pan = static_cast<float>(tv.getProperty("pan", 0.0));
+            t.sendADb = static_cast<float>(tv.getProperty("sendADb", -24.0));
+            t.sendBDb = static_cast<float>(tv.getProperty("sendBDb", -60.0));
+            t.muted = static_cast<bool>(tv.getProperty("muted", false));
+            t.soloed = static_cast<bool>(tv.getProperty("soloed", false));
+            t.armed = static_cast<bool>(tv.getProperty("armed", false));
+            t.monitorInput = static_cast<bool>(tv.getProperty("monitorInput", false));
+            t.showAutomation = static_cast<bool>(tv.getProperty("showAutomation", false));
+
+            if (auto* devArr = tv.getProperty("devices", {}).getArray())
+                for (const auto& dv : *devArr)
+                    t.devices.push_back(deserializeDevice(dv));
+
+            if (auto* arrClips = tv.getProperty("arrangementClips", {}).getArray())
+                for (const auto& cv : *arrClips)
+                    t.arrangementClips.push_back(deserializeClip(cv));
+
+            if (auto* sessClips = tv.getProperty("sessionClips", {}).getArray())
+            {
+                for (int s = 0; s < std::min(kNumSessionScenes, sessClips->size()); ++s)
+                    if ((*sessClips)[s].isObject())
+                        t.sessionClips[static_cast<size_t>(s)] = deserializeClip((*sessClips)[s]);
+            }
+
+            const auto autoVar = tv.getProperty("volumeAutomation", {});
+            if (autoVar.isObject())
+            {
+                t.volumeAutomation.enabled = static_cast<bool>(autoVar.getProperty("enabled", false));
+                if (auto* pts = autoVar.getProperty("points", {}).getArray())
+                {
+                    for (const auto& pt : *pts)
+                        t.volumeAutomation.points.push_back({
+                            static_cast<double>(pt.getProperty("b", 0.0)),
+                            static_cast<float>(pt.getProperty("v", 0.78))
+                        });
+                }
+            }
+
+            const auto patVar = tv.getProperty("stepPattern", {});
+            if (patVar.isObject())
+            {
+                t.stepPattern.swing = static_cast<float>(patVar.getProperty("swing", 0.0));
+                t.stepPattern.kitIndex = static_cast<int>(patVar.getProperty("kitIndex", 0));
+                if (auto* rows = patVar.getProperty("steps", {}).getArray())
+                {
+                    for (int r = 0; r < std::min(kNumDrumRows, rows->size()); ++r)
+                    {
+                        if (auto* row = (*rows)[r].getArray())
+                            for (int s = 0; s < std::min(kNumStepSeqSteps, row->size()); ++s)
+                                t.stepPattern.steps[static_cast<size_t>(r)][static_cast<size_t>(s)] = static_cast<float>((*row)[s]);
+                    }
+                }
+            }
+
+            p.tracks.push_back(std::move(t));
+        }
+    }
+
+    outProject = std::move(p);
+    return true;
+}
+
+bool ProjectSerializer::saveToFile(const Project& project, const juce::File& file, juce::String* errorMessage)
+{
+    const auto json = toJson(project);
+    if (!file.replaceWithText(json))
+    {
+        if (errorMessage)
+            *errorMessage = "Could not write project file: " + file.getFullPathName();
+        return false;
+    }
+    return true;
+}
+
+bool ProjectSerializer::loadFromFile(const juce::File& file, Project& outProject, juce::String* errorMessage)
+{
+    if (!file.existsAsFile())
+    {
+        if (errorMessage)
+            *errorMessage = "Project file does not exist: " + file.getFullPathName();
+        return false;
+    }
+    return fromJson(file.loadFileAsString(), outProject, errorMessage);
+}
+
+} // namespace sluga
