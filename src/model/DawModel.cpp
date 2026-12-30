@@ -1,11 +1,96 @@
 #include "model/DawModel.h"
+#include "warp/TransientAnalyzer.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 
 namespace sluga
 {
+
+namespace
+{
+uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t len) noexcept
+{
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i)
+    {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+template <typename T>
+uint64_t hashVal(uint64_t h, const T& val) noexcept
+{
+    return fnv1aUpdate(h, &val, sizeof(T));
+}
+
+// Synthesizes a clean 2-bar (8-beat at 120 BPM) studio percussion/groove stereo loop
+// so users can immediately explore the Warp Editor, transient markers, Auto-Warp, and Quantize.
+std::shared_ptr<juce::AudioBuffer<float>> synthesizeDemoPercLoop(double sampleRate, double bpm)
+{
+    const double beats = 8.0;
+    const int totalSamples = std::max(1, static_cast<int>(std::llround((beats * 60.0 / bpm) * sampleRate)));
+    auto buf = std::make_shared<juce::AudioBuffer<float>>(2, totalSamples);
+    buf->clear();
+
+    auto addHit = [&](double beatPos, int kind, float amp, float pan)
+    {
+        const int start = static_cast<int>(std::llround((beatPos * 60.0 / bpm) * sampleRate));
+        const int len = std::min(totalSamples - start, static_cast<int>(sampleRate * 0.22));
+        if (start < 0 || len <= 0)
+            return;
+        const float gL = amp * std::sqrt(0.5f * (1.0f - pan));
+        const float gR = amp * std::sqrt(0.5f * (1.0f + pan));
+        uint32_t rng = static_cast<uint32_t>(start * 2654435761u + kind * 97u + 1u);
+
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = static_cast<double>(i) / sampleRate;
+            rng = rng * 1664525u + 1013904223u;
+            const float noise = (static_cast<float>(rng >> 8) / 8388608.0f - 1.0f);
+            float s = 0.0f;
+            if (kind == 0) // Kick
+            {
+                const double env = std::exp(-t * 24.0);
+                const double freq = 52.0 + 135.0 * std::exp(-t * 48.0);
+                s = static_cast<float>(std::sin(6.28318530718 * freq * t) * env);
+            }
+            else if (kind == 1) // Rim / Clap snare
+            {
+                const double env = std::exp(-t * 36.0);
+                s = static_cast<float>((0.55 * std::sin(6.28318530718 * 210.0 * t) + 0.45 * noise) * env);
+            }
+            else // Crisp shaker / hi-hat
+            {
+                const double env = std::exp(-t * 75.0);
+                s = static_cast<float>(noise * 0.55 * env);
+            }
+            buf->addSample(0, start + i, s * gL);
+            buf->addSample(1, start + i, s * gR);
+        }
+    };
+
+    for (int bar = 0; bar < 2; ++bar)
+    {
+        const double b = static_cast<double>(bar) * 4.0;
+        addHit(b + 0.0, 0, 0.72f, 0.0f);
+        addHit(b + 0.5, 2, 0.28f, -0.35f);
+        addHit(b + 1.0, 1, 0.62f, 0.12f);
+        addHit(b + 1.5, 2, 0.30f, 0.35f);
+        addHit(b + 2.0, 0, 0.68f, 0.0f);
+        addHit(b + 2.5, 0, 0.52f, -0.05f);
+        addHit(b + 3.0, 1, 0.66f, -0.10f);
+        addHit(b + 3.5, 2, 0.34f, 0.40f);
+        addHit(b + 3.75, 2, 0.25f, -0.30f);
+    }
+
+    return buf;
+}
+} // namespace
 
 juce::String makeUniqueId(const juce::String& prefix)
 {
@@ -37,6 +122,79 @@ void AudioBufferData::rebuildPeaks(int numBins)
         }
         waveformPeaks[static_cast<size_t>(b)] = std::clamp(peak, 0.0f, 1.0f);
     }
+}
+
+void Clip::initializeWarpFromAudio(double fallbackBpm, bool runAutoAnalysis)
+{
+    if (!audio.isValid())
+        return;
+
+    const int64_t totalSamples = static_cast<int64_t>(audio.buffer->getNumSamples());
+    const double sr = audio.sampleRate > 0.0 ? audio.sampleRate : 48000.0;
+    const double safeBpm = std::clamp(fallbackBpm, kMinProjectBpm, kMaxProjectBpm);
+
+    if (runAutoAnalysis)
+    {
+        TransientAnalyzerConfig cfg;
+        cfg.sensitivity = warpParams.transientSensitivity;
+        analysisSummary = TransientAnalyzer::analyze(*audio.buffer, sr, cfg);
+        warpParams.resolvedAutoMode = analysisSummary.suggestedMode;
+
+        const double chosenBpm = (analysisSummary.bpmConfidence >= 0.35)
+            ? analysisSummary.estimatedBpm
+            : safeBpm;
+        sourceBpm = std::clamp(chosenBpm, kMinProjectBpm, kMaxProjectBpm);
+
+        if (warpMap.empty())
+            warpMap.initializeLinear(totalSamples, sr, sourceBpm, 0.0, true);
+    }
+    else
+    {
+        sourceBpm = safeBpm;
+        if (warpMap.empty())
+            warpMap.initializeLinear(totalSamples, sr, sourceBpm, 0.0, true);
+    }
+}
+
+uint64_t Clip::computeWarpConfigHash(double outputSampleRate, TrackTempoMode trackMode) const noexcept
+{
+    uint64_t h = 14695981039346656037ULL;
+    h = hashVal(h, kStretchAlgorithmVersion);
+    h = hashVal(h, outputSampleRate);
+    h = hashVal(h, static_cast<int>(trackMode));
+    h = hashVal(h, warpEnabled);
+    h = hashVal(h, sourceBpm);
+
+    // Source audio identity hash (path + length + sample rate + sampled fingerprint)
+    const int64_t nSamples = audio.isValid() ? static_cast<int64_t>(audio.buffer->getNumSamples()) : 0;
+    const int nCh = audio.isValid() ? audio.buffer->getNumChannels() : 0;
+    h = hashVal(h, nSamples);
+    h = hashVal(h, nCh);
+    h = hashVal(h, audio.sampleRate);
+    if (audio.isValid() && nSamples > 0)
+    {
+        const int64_t step = std::max<int64_t>(1, nSamples / 64);
+        for (int64_t i = 0; i < nSamples; i += step)
+        {
+            const float s = audio.buffer->getSample(0, static_cast<int>(i));
+            h = hashVal(h, s);
+        }
+    }
+
+    // WarpMap & WarpParameters
+    h = hashVal(h, warpMap.computeContentHash());
+    h = hashVal(h, static_cast<int>(warpParams.getEffectiveMode()));
+    h = hashVal(h, warpParams.pitchSemitones);
+    h = hashVal(h, warpParams.pitchCents);
+    h = hashVal(h, static_cast<int>(warpParams.beatsPreserve));
+    h = hashVal(h, static_cast<int>(warpParams.beatsLoopMode));
+    h = hashVal(h, warpParams.beatsEnvelope);
+    h = hashVal(h, warpParams.tonesGrainSizeMs);
+    h = hashVal(h, warpParams.textureGrainSizeMs);
+    h = hashVal(h, warpParams.textureFluctuation);
+    h = hashVal(h, warpParams.formantsPercent);
+    h = hashVal(h, warpParams.formantEnvelope);
+    return h;
 }
 
 float AutomationLane::evaluateAt(double beat, float fallback) const
@@ -668,10 +826,46 @@ Project Project::createDefaultDemoProject()
     padBreak.name = "Ambient Wash";
     pad.sessionClips[3] = padBreak;
 
+    // -------------------------------------------------------------------------
+    // Track 5: Live Percussion Audio Loop (Ready for Warp Editor & Timestretch)
+    // -------------------------------------------------------------------------
+    Track percAudio = Track::makeNew(TrackType::Audio, 4);
+    percAudio.name = "Perc Audio Loop";
+    percAudio.colour = juce::Colour(0xfff472b6);
+    percAudio.volumeDb = -5.5f;
+    percAudio.tempoMode = TrackTempoMode::Timestretch;
+
+    Clip percClip;
+    percClip.id = makeUniqueId("aud");
+    percClip.name = "Studio Groove 120";
+    percClip.type = ClipType::Audio;
+    percClip.startBeat = 0.0;
+    percClip.startTimeSeconds = 0.0;
+    percClip.lengthBeats = 16.0;
+    percClip.loopLengthBeats = 8.0;
+    percClip.looping = true;
+    percClip.colour = percAudio.colour;
+    percClip.audio.buffer = synthesizeDemoPercLoop(p.sampleRate, p.bpm);
+    percClip.audio.sampleRate = p.sampleRate;
+    percClip.audio.rebuildPeaks(256);
+    percClip.warpEnabled = true;
+    percClip.warpParams.mode = WarpMode::Auto;
+    percClip.warpParams.beatsLoopMode = BeatsLoopMode::BackAndForth;
+    percClip.initializeWarpFromAudio(p.bpm, true);
+    percClip.sourceBpm = p.bpm;
+    percClip.warpMap.initializeLinear(percClip.audio.buffer->getNumSamples(), p.sampleRate, p.bpm, 0.0, true);
+    percAudio.arrangementClips.push_back(percClip);
+
+    Clip percSess = percClip;
+    percSess.id = makeUniqueId("aud");
+    percSess.lengthBeats = 8.0;
+    percAudio.sessionClips[1] = percSess;
+
     p.tracks.push_back(std::move(drums));
     p.tracks.push_back(std::move(bass));
     p.tracks.push_back(std::move(guitar));
     p.tracks.push_back(std::move(pad));
+    p.tracks.push_back(std::move(percAudio));
 
     return p;
 }

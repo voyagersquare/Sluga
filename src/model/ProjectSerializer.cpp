@@ -43,6 +43,48 @@ juce::var serializeClip(const Clip& c, const juce::File& relativeBaseDir)
         notesArr.add(juce::var(nObj));
     }
     obj->setProperty("notes", notesArr);
+
+    // Format v3: Warp & Timestretch state
+    obj->setProperty("warpEnabled", c.warpEnabled);
+    obj->setProperty("startTimeSeconds", c.startTimeSeconds);
+    obj->setProperty("sourceBpm", c.sourceBpm);
+
+    auto* wpObj = new juce::DynamicObject();
+    wpObj->setProperty("mode", static_cast<int>(c.warpParams.mode));
+    wpObj->setProperty("resolvedAutoMode", static_cast<int>(c.warpParams.resolvedAutoMode));
+    wpObj->setProperty("pitchSemitones", c.warpParams.pitchSemitones);
+    wpObj->setProperty("pitchCents", c.warpParams.pitchCents);
+    wpObj->setProperty("beatsPreserve", static_cast<int>(c.warpParams.beatsPreserve));
+    wpObj->setProperty("beatsLoopMode", static_cast<int>(c.warpParams.beatsLoopMode));
+    wpObj->setProperty("beatsEnvelope", c.warpParams.beatsEnvelope);
+    wpObj->setProperty("tonesGrainSizeMs", c.warpParams.tonesGrainSizeMs);
+    wpObj->setProperty("textureGrainSizeMs", c.warpParams.textureGrainSizeMs);
+    wpObj->setProperty("textureFluctuation", c.warpParams.textureFluctuation);
+    wpObj->setProperty("formantsPercent", c.warpParams.formantsPercent);
+    wpObj->setProperty("formantEnvelope", c.warpParams.formantEnvelope);
+    wpObj->setProperty("transientSensitivity", c.warpParams.transientSensitivity);
+    obj->setProperty("warpParams", juce::var(wpObj));
+
+    if (!c.warpMap.empty())
+    {
+        auto* wmObj = new juce::DynamicObject();
+        wmObj->setProperty("sourceSampleRate", c.warpMap.getSourceSampleRate());
+        wmObj->setProperty("nominalBpm", c.warpMap.getNominalBpm());
+        wmObj->setProperty("totalSourceSamples", static_cast<juce::int64>(c.warpMap.getTotalSourceSamples()));
+        wmObj->setProperty("boundsLocked", c.warpMap.areBoundsLocked());
+        juce::Array<juce::var> mkArr;
+        for (const auto& mk : c.warpMap.getMarkers())
+        {
+            auto* mObj = new juce::DynamicObject();
+            mObj->setProperty("s", static_cast<juce::int64>(mk.sourceSample));
+            mObj->setProperty("b", mk.beatPosition);
+            mObj->setProperty("lk", mk.locked);
+            mkArr.add(juce::var(mObj));
+        }
+        wmObj->setProperty("markers", mkArr);
+        obj->setProperty("warpMap", juce::var(wmObj));
+    }
+
     return juce::var(obj);
 }
 
@@ -76,6 +118,55 @@ Clip deserializeClip(const juce::var& v)
             c.notes.push_back(n);
         }
     }
+
+    // Format v3 (backwards-compatible defaults for v1/v2 projects)
+    c.warpEnabled = static_cast<bool>(v.getProperty("warpEnabled", true));
+    c.startTimeSeconds = std::max(0.0, static_cast<double>(v.getProperty("startTimeSeconds", 0.0)));
+    c.sourceBpm = std::clamp(static_cast<double>(v.getProperty("sourceBpm", 120.0)), kMinProjectBpm, kMaxProjectBpm);
+
+    const auto wpVar = v.getProperty("warpParams", {});
+    if (wpVar.isObject())
+    {
+        c.warpParams.mode = static_cast<WarpMode>(std::clamp(static_cast<int>(wpVar.getProperty("mode", static_cast<int>(WarpMode::Auto))), 0, 6));
+        c.warpParams.resolvedAutoMode = static_cast<WarpMode>(std::clamp(static_cast<int>(wpVar.getProperty("resolvedAutoMode", static_cast<int>(WarpMode::Complex))), 0, 5));
+        c.warpParams.pitchSemitones = std::clamp(static_cast<double>(wpVar.getProperty("pitchSemitones", 0.0)), kMinPitchSemitones, kMaxPitchSemitones);
+        c.warpParams.pitchCents = std::clamp(static_cast<double>(wpVar.getProperty("pitchCents", 0.0)), -100.0, 100.0);
+        c.warpParams.beatsPreserve = static_cast<BeatsPreserve>(std::clamp(static_cast<int>(wpVar.getProperty("beatsPreserve", 0)), 0, 4));
+        c.warpParams.beatsLoopMode = static_cast<BeatsLoopMode>(std::clamp(static_cast<int>(wpVar.getProperty("beatsLoopMode", 1)), 0, 2));
+        c.warpParams.beatsEnvelope = std::clamp(static_cast<float>(wpVar.getProperty("beatsEnvelope", 100.0)), 0.0f, 100.0f);
+        c.warpParams.tonesGrainSizeMs = std::clamp(static_cast<float>(wpVar.getProperty("tonesGrainSizeMs", 30.0)), 12.0f, 100.0f);
+        c.warpParams.textureGrainSizeMs = std::clamp(static_cast<float>(wpVar.getProperty("textureGrainSizeMs", 60.0)), 15.0f, 260.0f);
+        c.warpParams.textureFluctuation = std::clamp(static_cast<float>(wpVar.getProperty("textureFluctuation", 25.0)), 0.0f, 100.0f);
+        c.warpParams.formantsPercent = std::clamp(static_cast<float>(wpVar.getProperty("formantsPercent", 100.0)), 0.0f, 100.0f);
+        c.warpParams.formantEnvelope = std::clamp(static_cast<float>(wpVar.getProperty("formantEnvelope", 128.0)), 0.0f, 256.0f);
+        c.warpParams.transientSensitivity = std::clamp(static_cast<float>(wpVar.getProperty("transientSensitivity", 50.0)), 0.0f, 100.0f);
+    }
+
+    const auto wmVar = v.getProperty("warpMap", {});
+    if (wmVar.isObject())
+    {
+        const double sr = std::clamp(static_cast<double>(wmVar.getProperty("sourceSampleRate", 48000.0)), 8000.0, 384000.0);
+        const double nomBpm = std::clamp(static_cast<double>(wmVar.getProperty("nominalBpm", c.sourceBpm)), kMinProjectBpm, kMaxProjectBpm);
+        const bool locked = static_cast<bool>(wmVar.getProperty("boundsLocked", false));
+        std::vector<WarpMarker> markers;
+        if (auto* mkArr = wmVar.getProperty("markers", {}).getArray())
+        {
+            for (const auto& item : *mkArr)
+            {
+                WarpMarker mk;
+                mk.sourceSample = static_cast<int64_t>(static_cast<juce::int64>(item.getProperty("s", 0)));
+                mk.beatPosition = static_cast<double>(item.getProperty("b", 0.0));
+                mk.locked = static_cast<bool>(item.getProperty("lk", false));
+                markers.push_back(mk);
+            }
+        }
+        if (!markers.empty())
+        {
+            c.warpMap.setMarkers(markers, sr, nomBpm, false);
+            c.warpMap.setBoundsLocked(locked, false);
+        }
+    }
+
     return c;
 }
 
@@ -158,6 +249,7 @@ juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relat
         auto* t0 = new juce::DynamicObject();
         t0->setProperty("beat", 0.0);
         t0->setProperty("bpm", p.bpm);
+        t0->setProperty("ramp", false);
         tempoArr.add(juce::var(t0));
     }
     else
@@ -167,6 +259,7 @@ juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relat
             auto* tObj = new juce::DynamicObject();
             tObj->setProperty("beat", te.beat);
             tObj->setProperty("bpm", te.bpm);
+            tObj->setProperty("ramp", te.linearRampToNext);
             tempoArr.add(juce::var(tObj));
         }
     }
@@ -218,6 +311,8 @@ juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relat
         tObj->setProperty("armed", t.armed);
         tObj->setProperty("monitorInput", t.monitorInput);
         tObj->setProperty("showAutomation", t.showAutomation);
+        tObj->setProperty("tempoMode", static_cast<int>(t.tempoMode));
+        tObj->setProperty("warpGroupId", t.warpGroupId);
 
         juce::Array<juce::var> devArr;
         for (const auto& d : t.devices)
@@ -350,12 +445,13 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
         {
             p.tempoMap.push_back({
                 std::max(0.0, static_cast<double>(tv.getProperty("beat", 0.0))),
-                std::clamp(static_cast<double>(tv.getProperty("bpm", p.bpm)), 20.0, 300.0)
+                std::clamp(static_cast<double>(tv.getProperty("bpm", p.bpm)), 20.0, 300.0),
+                static_cast<bool>(tv.getProperty("ramp", false))
             });
         }
     }
     if (p.tempoMap.empty())
-        p.tempoMap.push_back({ 0.0, p.bpm });
+        p.tempoMap.push_back({ 0.0, p.bpm, false });
 
     if (auto* markersArr = parsed.getProperty("markers", {}).getArray())
     {
@@ -405,6 +501,9 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
             t.armed = static_cast<bool>(tv.getProperty("armed", false));
             t.monitorInput = static_cast<bool>(tv.getProperty("monitorInput", false));
             t.showAutomation = static_cast<bool>(tv.getProperty("showAutomation", false));
+            t.tempoMode = static_cast<TrackTempoMode>(std::clamp(
+                static_cast<int>(tv.getProperty("tempoMode", static_cast<int>(TrackTempoMode::Timestretch))), 0, 2));
+            t.warpGroupId = std::max(0, static_cast<int>(tv.getProperty("warpGroupId", 0)));
 
             if (auto* devArr = tv.getProperty("devices", {}).getArray())
                 for (const auto& dv : *devArr)

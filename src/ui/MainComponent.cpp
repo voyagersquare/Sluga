@@ -19,7 +19,8 @@ MainComponent::MainComponent(bool startAudioHardware)
       deviceChainView(audioEngine),
       pianoRollView(audioEngine),
       stepSequencerView(audioEngine),
-      consoleMixerView(audioEngine)
+      consoleMixerView(audioEngine),
+      warpEditor(audioEngine)
 {
     setLookAndFeel(&lookAndFeel);
     setWantsKeyboardFocus(true);
@@ -42,6 +43,7 @@ MainComponent::MainComponent(bool startAudioHardware)
     addChildComponent(pianoRollView);
     addChildComponent(stepSequencerView);
     addChildComponent(consoleMixerView);
+    addChildComponent(warpEditor);
 
     auto initTabBtn = [this](juce::TextButton& b, BottomTab tab, const juce::Colour& col) {
         b.setColour(juce::TextButton::buttonOnColourId, col);
@@ -52,6 +54,7 @@ MainComponent::MainComponent(bool startAudioHardware)
     initTabBtn(tabPianoBtn,   BottomTab::PianoRoll, theme::accentViolet);
     initTabBtn(tabStepsBtn,   BottomTab::StepSequencer, theme::accentAmber);
     initTabBtn(tabMixerBtn,   BottomTab::ConsoleMixer, theme::accentGreen);
+    initTabBtn(tabWarpBtn,    BottomTab::WarpEditor, theme::accentAmber);
 
     // Wire callbacks to FileMenuController & panels
     transportBar.onFileMenu = [this] { fileController.showFileMenu(transportBar.getFileButton()); };
@@ -69,23 +72,45 @@ MainComponent::MainComponent(bool startAudioHardware)
     browserPanel.onProjectChanged = [this] { forceUiRefresh(); };
     browserPanel.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
 
-    arrangementView.onTrackSelected = [this](int idx) { selectTrack(idx); };
-    arrangementView.onClipOpenedForEdit = [this](ClipSelection sel) {
+    auto openClipEditor = [this](ClipSelection sel, const juce::String& sourceLabel) {
         selectTrack(sel.trackIndex);
-        pianoRollView.setTargetClip(sel);
-        setBottomTab(BottomTab::PianoRoll);
-        setInfoText("Editing clip in Scale-Locked Piano Roll");
+        const auto proj = audioEngine.getProjectCopy();
+        bool isAudioClip = false;
+        if (sel.trackIndex >= 0 && sel.trackIndex < static_cast<int>(proj.tracks.size()))
+        {
+            const auto& tr = proj.tracks[static_cast<size_t>(sel.trackIndex)];
+            if (sel.isSession && sel.clipIndex >= 0 && sel.clipIndex < kNumSessionScenes
+                && tr.sessionClips[static_cast<size_t>(sel.clipIndex)].has_value())
+            {
+                isAudioClip = (tr.sessionClips[static_cast<size_t>(sel.clipIndex)]->type == ClipType::Audio);
+            }
+            else if (!sel.isSession && sel.clipIndex >= 0 && sel.clipIndex < static_cast<int>(tr.arrangementClips.size()))
+            {
+                isAudioClip = (tr.arrangementClips[static_cast<size_t>(sel.clipIndex)].type == ClipType::Audio);
+            }
+        }
+
+        if (isAudioClip)
+        {
+            warpEditor.setTargetClip(sel);
+            setBottomTab(BottomTab::WarpEditor);
+            setInfoText("Editing " + sourceLabel + " Audio clip in Warp & Timestretch Editor");
+        }
+        else
+        {
+            pianoRollView.setTargetClip(sel);
+            setBottomTab(BottomTab::PianoRoll);
+            setInfoText("Editing " + sourceLabel + " MIDI clip in Scale-Locked Piano Roll");
+        }
     };
+
+    arrangementView.onTrackSelected = [this](int idx) { selectTrack(idx); };
+    arrangementView.onClipOpenedForEdit = [openClipEditor](ClipSelection sel) { openClipEditor(sel, "Arrangement"); };
     arrangementView.onProjectChanged = [this] { forceUiRefresh(); };
     arrangementView.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
 
     sessionView.onTrackSelected = [this](int idx) { selectTrack(idx); };
-    sessionView.onClipOpenedForEdit = [this](ClipSelection sel) {
-        selectTrack(sel.trackIndex);
-        pianoRollView.setTargetClip(sel);
-        setBottomTab(BottomTab::PianoRoll);
-        setInfoText("Editing Session clip in Piano Roll");
-    };
+    sessionView.onClipOpenedForEdit = [openClipEditor](ClipSelection sel) { openClipEditor(sel, "Session"); };
     sessionView.onProjectChanged = [this] { forceUiRefresh(); };
     sessionView.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
 
@@ -102,10 +127,14 @@ MainComponent::MainComponent(bool startAudioHardware)
     consoleMixerView.onProjectChanged = [this] { forceUiRefresh(); };
     consoleMixerView.onExportWavRequested = [this] { fileController.actionExportAudio(ExportScope::FullSong); };
 
+    warpEditor.onProjectChanged = [this] { forceUiRefresh(); };
+    warpEditor.onInfoStatus = [this](const juce::String& s) { setInfoText(s); };
+
     setMainViewMode(MainViewMode::Arrangement);
     setBottomTab(BottomTab::DeviceChain);
     transportBar.setPanelToggles(showInspector, showBrowser, showBottomDock);
     selectTrack(2); // Default focus on Twin Guitar track so users immediately see PolySynth + Fender Amp + EQ!
+    warpEditor.selectFirstAudioClipInProject();
     audioEngine.markProjectClean();
     forceUiRefresh();
 
@@ -186,11 +215,13 @@ void MainComponent::setBottomTab(BottomTab tab)
     tabPianoBtn.setToggleState(tab == BottomTab::PianoRoll, juce::dontSendNotification);
     tabStepsBtn.setToggleState(tab == BottomTab::StepSequencer, juce::dontSendNotification);
     tabMixerBtn.setToggleState(tab == BottomTab::ConsoleMixer, juce::dontSendNotification);
+    tabWarpBtn.setToggleState(tab == BottomTab::WarpEditor, juce::dontSendNotification);
 
     deviceChainView.setVisible(showBottomDock && tab == BottomTab::DeviceChain);
     pianoRollView.setVisible(showBottomDock && tab == BottomTab::PianoRoll);
     stepSequencerView.setVisible(showBottomDock && tab == BottomTab::StepSequencer);
     consoleMixerView.setVisible(showBottomDock && tab == BottomTab::ConsoleMixer);
+    warpEditor.setVisible(showBottomDock && tab == BottomTab::WarpEditor);
     resized();
 }
 
@@ -200,6 +231,18 @@ void MainComponent::selectTrack(int trackIndex)
     selectedTrackIndex = std::clamp(trackIndex, 0, std::max(0, static_cast<int>(proj.tracks.size()) - 1));
     audioEngine.setSelectedTrackIndex(selectedTrackIndex);
     pianoRollView.setTargetClip({ selectedTrackIndex, false, 0 });
+    if (selectedTrackIndex >= 0 && selectedTrackIndex < static_cast<int>(proj.tracks.size()))
+    {
+        const auto& tr = proj.tracks[static_cast<size_t>(selectedTrackIndex)];
+        for (size_t ci = 0; ci < tr.arrangementClips.size(); ++ci)
+        {
+            if (tr.arrangementClips[ci].type == ClipType::Audio && tr.arrangementClips[ci].audio.isValid())
+            {
+                warpEditor.setTargetClip({ selectedTrackIndex, false, static_cast<int>(ci) });
+                break;
+            }
+        }
+    }
     forceUiRefresh();
 }
 
@@ -218,6 +261,7 @@ void MainComponent::forceUiRefresh()
     pianoRollView.syncFromEngine(proj, tel);
     stepSequencerView.syncFromEngine(proj, tel, selectedTrackIndex);
     consoleMixerView.syncFromEngine(proj, tel, selectedTrackIndex);
+    warpEditor.syncFromEngine(proj, tel);
     updateWindowTitleIfNeeded();
     repaint(statusBarRect);
 }
@@ -242,15 +286,18 @@ void MainComponent::resized()
         tabPianoBtn.setVisible(true);
         tabStepsBtn.setVisible(true);
         tabMixerBtn.setVisible(true);
+        tabWarpBtn.setVisible(true);
         tabDevicesBtn.setBounds(tabs.removeFromLeft(130)); tabs.removeFromLeft(4);
         tabPianoBtn.setBounds(tabs.removeFromLeft(116)); tabs.removeFromLeft(4);
         tabStepsBtn.setBounds(tabs.removeFromLeft(152)); tabs.removeFromLeft(4);
-        tabMixerBtn.setBounds(tabs.removeFromLeft(134));
+        tabMixerBtn.setBounds(tabs.removeFromLeft(134)); tabs.removeFromLeft(4);
+        tabWarpBtn.setBounds(tabs.removeFromLeft(126));
 
         deviceChainView.setBounds(dockArea);
         pianoRollView.setBounds(dockArea);
         stepSequencerView.setBounds(dockArea);
         consoleMixerView.setBounds(dockArea);
+        warpEditor.setBounds(dockArea);
     }
     else
     {
@@ -259,10 +306,12 @@ void MainComponent::resized()
         tabPianoBtn.setVisible(false);
         tabStepsBtn.setVisible(false);
         tabMixerBtn.setVisible(false);
+        tabWarpBtn.setVisible(false);
         deviceChainView.setVisible(false);
         pianoRollView.setVisible(false);
         stepSequencerView.setVisible(false);
         consoleMixerView.setVisible(false);
+        warpEditor.setVisible(false);
     }
 
     inspectorPanel.setVisible(showInspector);
@@ -512,6 +561,7 @@ bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* origi
     if (key == juce::KeyPress::F2Key) { setBottomTab(BottomTab::PianoRoll); return true; }
     if (key == juce::KeyPress::F3Key) { setBottomTab(BottomTab::StepSequencer); return true; }
     if (key == juce::KeyPress::F4Key) { setBottomTab(BottomTab::ConsoleMixer); return true; }
+    if (key == juce::KeyPress::F5Key) { setBottomTab(BottomTab::WarpEditor); return true; }
 
     static const std::map<juce::juce_wchar, int> kKeyToSemi = {
         { 'a', 0 }, { 'w', 1 }, { 's', 2 }, { 'e', 3 }, { 'd', 4 },

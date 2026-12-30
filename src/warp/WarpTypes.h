@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -74,7 +75,7 @@ struct WarpMarker
     bool operator==(const WarpMarker& other) const noexcept
     {
         return sourceSample == other.sourceSample
-            && beatPosition == other.beatPosition
+            && std::abs(beatPosition - other.beatPosition) <= 1e-12
             && locked == other.locked;
     }
 };

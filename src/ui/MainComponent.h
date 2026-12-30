@@ -12,6 +12,7 @@
 #include "ui/SlugaLookAndFeel.h"
 #include "ui/StepSequencerView.h"
 #include "ui/TransportBar.h"
+#include "ui/WarpEditor.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -27,7 +28,8 @@ enum class BottomTab
     DeviceChain = 0,
     PianoRoll,
     StepSequencer,
-    ConsoleMixer
+    ConsoleMixer,
+    WarpEditor
 };
 
 class MainComponent : public juce::Component,
@@ -71,6 +73,7 @@ public:
 
     AudioEngine& getAudioEngine() { return audioEngine; }
     ArrangementView& getArrangementView() { return arrangementView; }
+    WarpEditor& getWarpEditor() { return warpEditor; }
     FileMenuController& getFileMenuController() { return fileController; }
 
 private:
@@ -94,11 +97,13 @@ private:
     PianoRollView pianoRollView;
     StepSequencerView stepSequencerView;
     ConsoleMixerView consoleMixerView;
+    WarpEditor warpEditor;
 
     juce::TextButton tabDevicesBtn { "1  Device Chain" };
     juce::TextButton tabPianoBtn   { "2  Piano Roll" };
     juce::TextButton tabStepsBtn   { "3  Pattern Sequencer" };
     juce::TextButton tabMixerBtn   { "4  Console Mixer" };
+    juce::TextButton tabWarpBtn    { "5  Warp Editor" };
 
     MainViewMode mainViewMode = MainViewMode::Arrangement;
     BottomTab activeBottomTab = BottomTab::DeviceChain;

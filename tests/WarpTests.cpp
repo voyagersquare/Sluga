@@ -1,4 +1,8 @@
+#include "engine/AudioEngine.h"
+#include "model/ProjectSerializer.h"
+#include "warp/AudioQuantizer.h"
 #include "warp/BeatsEngine.h"
+#include "warp/ClipWarpPlayer.h"
 #include "warp/IStretchEngine.h"
 #include "warp/RePitchEngine.h"
 #include "warp/SpectralEngine.h"
@@ -1930,6 +1934,400 @@ void runTonesAndTextureTests()
     }
 }
 
+void runPhase6IntegrationTests()
+{
+    constexpr double kSr = 48000.0;
+
+    // 1. AudioQuantizer: straight, triplet (1/8T), Strength (50% vs 100%), Swing & locked bounds
+    {
+        // 4 beats at 120 BPM = 96000 samples (24000 samples/beat)
+        const int64_t totalSamples = 96000;
+        WarpMap map(totalSamples, kSr, 120.0);
+        map.setBoundsLocked(true, false);
+
+        // Off-grid transient at beat 1.07 (25680 samples) & beat 2.31 (~1/8T = 2.3333)
+        std::vector<TransientCandidate> transients = {
+            { static_cast<int64_t>(std::llround(1.07 * 24000.0)), 0.9f },
+            { static_cast<int64_t>(std::llround(2.31 * 24000.0)), 0.85f }
+        };
+
+        // 1a. Straight 1/4 @ 50% strength
+        WarpMap mapHalf = map;
+        QuantizeOptions optHalf;
+        optHalf.gridBeats = AudioQuantizer::kGridQuarter;
+        optHalf.strengthPercent = 50.0f;
+        optHalf.swingPercent = 0.0f;
+        const auto resHalf = AudioQuantizer::quantizeWarpMap(mapHalf, transients, optHalf, true);
+        const double beatHalf = mapHalf.sourceToBeat(static_cast<double>(transients[0].samplePosition));
+        const bool halfOk = mapHalf.isValid() && resHalf.markersAdded == 2
+                         && std::abs(beatHalf - 1.035) < 1e-4
+                         && mapHalf[0].beatPosition == 0.0 && std::abs(mapHalf[mapHalf.size() - 1].beatPosition - 4.0) < 1e-6;
+
+        // 1b. Triplet 1/8T @ 100% strength -> 2.31 snaps cleanly to 7/3 = 2.333333...
+        WarpMap mapTrip = map;
+        QuantizeOptions optTrip;
+        optTrip.gridBeats = AudioQuantizer::kGridEighthTriplet;
+        optTrip.strengthPercent = 100.0f;
+        optTrip.swingPercent = 0.0f;
+        (void)AudioQuantizer::quantizeWarpMap(mapTrip, transients, optTrip, true);
+        const double beatTrip = mapTrip.sourceToBeat(static_cast<double>(transients[1].samplePosition));
+        const bool tripOk = mapTrip.isValid() && std::abs(beatTrip - (7.0 / 3.0)) < 1e-4;
+
+        // 1c. Swing 60% on 1/8 grid -> odd 1/8 slot at 1.5 shifts later cleanly
+        WarpMap mapSwing(totalSamples, kSr, 120.0);
+        mapSwing.setBoundsLocked(true, false);
+        std::vector<TransientCandidate> swingTr = {
+            { static_cast<int64_t>(std::llround(1.52 * 24000.0)), 0.9f }
+        };
+        QuantizeOptions optSwing;
+        optSwing.gridBeats = AudioQuantizer::kGridEighth;
+        optSwing.strengthPercent = 100.0f;
+        optSwing.swingPercent = 60.0f;
+        (void)AudioQuantizer::quantizeWarpMap(mapSwing, swingTr, optSwing, true);
+        const double beatSwing = mapSwing.sourceToBeat(static_cast<double>(swingTr[0].samplePosition));
+        const double expectedSwing = WarpMap::snapBeatToGrid(1.52, AudioQuantizer::kGridEighth, 60.0f);
+        const bool swingOk = mapSwing.isValid() && std::abs(beatSwing - expectedSwing) < 1e-4 && beatSwing > 1.55;
+
+        // Undo restores original 2-marker map
+        const bool undoOk = mapHalf.canUndo() && mapHalf.undo() && mapHalf.size() == 2;
+
+        check(halfOk && tripOk && swingOk && undoOk,
+              "AudioQuantizer: straight, triplet (1/8T), Strength (50%/100%), Swing, locked bounds & Undo");
+    }
+
+    // 2. AudioQuantizer: Multi-track phase-locked drum group produces identical WarpMaps
+    {
+        const int totalSamples = static_cast<int>(kSr * 2.0); // 4 beats @ 120 BPM
+        auto makeKitTrack = [&](const std::vector<double>& hitBeats, double freqHz)
+        {
+            juce::AudioBuffer<float> buf(2, totalSamples);
+            buf.clear();
+            for (double b : hitBeats)
+            {
+                const int s0 = static_cast<int>(std::llround(b * 24000.0));
+                const int len = std::min(totalSamples - s0, 2400);
+                for (int i = 0; i < len; ++i)
+                {
+                    const float env = std::exp(-static_cast<float>(i) / 420.0f);
+                    const float v = 0.8f * env * std::sin(static_cast<float>(kTwoPi * freqHz * i / kSr));
+                    buf.setSample(0, s0 + i, v);
+                    buf.setSample(1, s0 + i, v);
+                }
+            }
+            return buf;
+        };
+
+        auto kick = makeKitTrack({ 0.0, 2.04 }, 70.0);
+        auto snare = makeKitTrack({ 1.03, 2.97 }, 210.0);
+        auto overhead = makeKitTrack({ 0.0, 1.03, 2.04, 2.97 }, 950.0);
+
+        std::vector<const juce::AudioBuffer<float>*> ptrs = { &kick, &snare, &overhead };
+        TransientAnalyzerConfig acfg;
+        acfg.sensitivity = 60.0f;
+        QuantizeOptions qopts;
+        qopts.gridBeats = AudioQuantizer::kGridQuarter;
+        qopts.strengthPercent = 100.0f;
+
+        std::vector<WarpMap> groupMaps;
+        (void)AudioQuantizer::analyzeAndQuantizeDrumGroup(ptrs, kSr, acfg, &qopts, groupMaps, 120.0, true);
+
+        bool phaseLocked = (groupMaps.size() == 3 && groupMaps[0].isValid() && groupMaps[0].size() >= 3);
+        if (phaseLocked)
+        {
+            const uint64_t h0 = groupMaps[0].computeContentHash();
+            phaseLocked = (groupMaps[1].computeContentHash() == h0)
+                       && (groupMaps[2].computeContentHash() == h0)
+                       && (groupMaps[0].getMarkers() == groupMaps[1].getMarkers())
+                       && (groupMaps[0].getMarkers() == groupMaps[2].getMarkers());
+        }
+        check(phaseLocked, "AudioQuantizer: multi-track drum group produces bit-identical phase-locked WarpMaps");
+    }
+
+    // 3. ClipWarpPlayer: TrackTempoMode (DontFollow vs Follow vs Timestretch) on 120 -> 150 BPM change
+    {
+        // Build a 2-beat (1.0s @ 120 BPM) clip with two crisp impulses at local t = 0.0s (beat 0) and t = 0.5s (beat 1)
+        const int srcLen = static_cast<int>(kSr * 1.2);
+        auto srcBuf = std::make_shared<juce::AudioBuffer<float>>(2, srcLen);
+        srcBuf->clear();
+        auto stampPulse = [&](int pos)
+        {
+            for (int i = 0; i < 64 && pos + i < srcLen; ++i)
+            {
+                const float v = 0.9f * std::exp(-static_cast<float>(i) / 14.0f);
+                srcBuf->setSample(0, pos + i, v);
+                srcBuf->setSample(1, pos + i, v);
+            }
+        };
+        stampPulse(0);
+        stampPulse(24000); // 0.500 s = beat 1.0 @ 120 BPM
+
+        auto renderModeAndFindPeaks = [&](TrackTempoMode mode) -> std::pair<double, double>
+        {
+            ClipWarpPlayer player;
+            player.prepare(kSr, 256, StretchQualityMode::RealTime);
+
+            ClipWarpConfig cfg;
+            cfg.sourceBuffer = srcBuf;
+            cfg.sourceSampleRate = kSr;
+            cfg.sourceBpm = 120.0;
+            cfg.startBeat = 2.0;          // At 120 BPM -> 1.000 s; at 150 BPM -> 0.800 s
+            cfg.startTimeSeconds = 1.0;   // Anchored at 1.000 s for DontFollow
+            cfg.lengthBeats = 2.5;
+            cfg.loopLengthBeats = 2.5;
+            cfg.looping = false;
+            cfg.tempoMode = mode;
+            cfg.warpEnabled = true;
+            cfg.params.mode = WarpMode::Beats;
+            cfg.params.beatsLoopMode = BeatsLoopMode::Off;
+            cfg.warpMap.initializeLinear(srcLen, kSr, 120.0, 0.0, true);
+            cfg.transientSamples = { 0, 24000 };
+            cfg.configHash = 1001 + static_cast<uint64_t>(mode);
+            player.publishConfig(cfg);
+
+            TempoMap tm150(150.0); // Project raised from 120 -> 150 BPM (0.400 s per beat)
+            const int totalOut = static_cast<int>(kSr * 2.0); // 0.0s .. 2.0s
+            std::vector<float> outL(static_cast<size_t>(totalOut), 0.0f);
+            std::vector<float> outR(static_cast<size_t>(totalOut), 0.0f);
+
+            for (int pos = 0; pos < totalOut; pos += 256)
+            {
+                const int chunk = std::min(256, totalOut - pos);
+                const double bStart = tm150.secondsToBeat(static_cast<double>(pos) / kSr);
+                player.renderBlock(outL.data() + pos, outR.data() + pos, chunk, bStart, tm150, false);
+            }
+
+            // Locate first peak in [0.70s .. 1.10s] and second peak in [1.12s .. 1.60s]
+            auto findPeakSec = [&](double sA, double sB) -> double
+            {
+                const int iA = std::clamp(static_cast<int>(sA * kSr), 0, totalOut - 1);
+                const int iB = std::clamp(static_cast<int>(sB * kSr), iA + 1, totalOut);
+                int bestI = iA;
+                float bestV = -1.0f;
+                for (int i = iA; i < iB; ++i)
+                {
+                    const float a = std::abs(outL[static_cast<size_t>(i)]);
+                    if (a > bestV) { bestV = a; bestI = i; }
+                }
+                return static_cast<double>(bestI) / kSr;
+            };
+            return { findPeakSec(0.70, 1.10), findPeakSec(1.12, 1.60) };
+        };
+
+        const auto [df1, df2] = renderModeAndFindPeaks(TrackTempoMode::DontFollow);
+        const auto [fl1, fl2] = renderModeAndFindPeaks(TrackTempoMode::Follow);
+        const auto [ts1, ts2] = renderModeAndFindPeaks(TrackTempoMode::Timestretch);
+
+        const bool dontFollowOk = std::abs(df1 - 1.000) < 0.005 && std::abs((df2 - df1) - 0.500) < 0.005;
+        const bool followOk     = std::abs(fl1 - 0.800) < 0.005 && std::abs((fl2 - fl1) - 0.500) < 0.005;
+        const bool stretchOk    = std::abs(ts1 - 0.800) < 0.005 && std::abs((ts2 - ts1) - 0.400) < 0.005;
+
+        check(dontFollowOk && followOk && stretchOk,
+              "ClipWarpPlayer: TrackTempoMode DontFollow (1.0s/0.5s), Follow (0.8s/0.5s) & Timestretch (0.8s/0.4s)",
+              "DF=(" + std::to_string(df1) + "," + std::to_string(df2 - df1)
+                  + ") FL=(" + std::to_string(fl1) + "," + std::to_string(fl2 - fl1)
+                  + ") TS=(" + std::to_string(ts1) + "," + std::to_string(ts2 - ts1) + ")");
+    }
+
+    // 4. ClipWarpPlayer: Tempo ramp automation (100->140 BPM), loop wrap, seek, scrub, live params & RT->HQ crossfade
+    {
+        auto srcBuf = std::make_shared<juce::AudioBuffer<float>>(makeSineBuffer(2, 96000, kSr, 440.0, 0.5f));
+        ClipWarpPlayer player;
+        player.prepare(kSr, 256, StretchQualityMode::RealTime);
+
+        ClipWarpConfig cfg;
+        cfg.sourceBuffer = srcBuf;
+        cfg.sourceSampleRate = kSr;
+        cfg.sourceBpm = 120.0;
+        cfg.startBeat = 0.0;
+        cfg.lengthBeats = 16.0;
+        cfg.loopLengthBeats = 4.0;
+        cfg.looping = true;
+        cfg.tempoMode = TrackTempoMode::Timestretch;
+        cfg.warpEnabled = true;
+        cfg.params.mode = WarpMode::Complex;
+        cfg.warpMap.initializeLinear(96000, kSr, 120.0, 0.0, true);
+        cfg.configHash = 0xDEADBEEF1234ULL;
+        player.publishConfig(cfg);
+
+        TempoMap rampMap;
+        rampMap.setPoints({ { 0.0, 100.0, true }, { 8.0, 140.0, false } });
+
+        std::vector<float> outL(256, 0.0f), outR(256, 0.0f);
+        bool allFinite = true;
+        double energy = 0.0;
+        int reportedLat = 0;
+
+        // Stream across ramp + clip loop boundary + lock-free param tweak + HQ cache handoff
+        for (int blk = 0; blk < 120; ++blk)
+        {
+            std::fill(outL.begin(), outL.end(), 0.0f);
+            std::fill(outR.begin(), outR.end(), 0.0f);
+            double beat = rampMap.secondsToBeat(static_cast<double>(blk * 256) / kSr);
+            bool wrapped = false;
+            if (blk == 50)
+            {
+                // Live lock-free pitch shift update while streaming
+                WarpParameters wp = cfg.params;
+                wp.pitchSemitones = 3.0;
+                player.updateParametersLockFree(wp, 120.0);
+            }
+            if (blk == 70)
+            {
+                // Playhead jump seek backward
+                beat = 0.5;
+                wrapped = true;
+            }
+            if (blk == 85)
+            {
+                // Publish pre-rendered HQ cache buffer -> triggers equal-power RT->HQ crossfade
+                auto hqBuf = std::make_shared<juce::AudioBuffer<float>>(makeSineBuffer(2, 96000, kSr, 440.0, 0.5f));
+                player.publishHqCacheBuffer(hqBuf, kSr, cfg.configHash);
+            }
+
+            player.renderBlock(outL.data(), outR.data(), 256, beat, rampMap, wrapped);
+            if (blk == 20)
+                reportedLat = player.getReportedEngineLatencySamples();
+
+            for (int i = 0; i < 256; ++i)
+            {
+                if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                    allFinite = false;
+                energy += static_cast<double>(outL[static_cast<size_t>(i)]) * outL[static_cast<size_t>(i)];
+            }
+        }
+
+        // Scrub window test
+        std::fill(outL.begin(), outL.end(), 0.0f);
+        std::fill(outR.begin(), outR.end(), 0.0f);
+        const bool scrubProduced = player.renderScrubBlock(outL.data(), outR.data(), 256, 1.5, 256, 2048);
+        float scrubPeak = 0.0f;
+        for (float v : outL) scrubPeak = std::max(scrubPeak, std::abs(v));
+
+        check(allFinite && energy > 1.0 && reportedLat > 0 && player.isUsingHqCache()
+                  && scrubProduced && scrubPeak > 0.05f,
+              "ClipWarpPlayer: tempo ramp, loop wrap, playhead seek, lock-free params, RT->HQ crossfade & scrub");
+    }
+
+    // 5. AudioEngine RT integration: warped audio playback with tempo automation & scrub
+    {
+        AudioEngine engine;
+        engine.prepareOffline(kSr, 256);
+        engine.mutateProject([](Project& p) {
+            p.bpm = 135.0;
+            p.tempoMap = { { 0.0, 120.0, true }, { 4.0, 145.0, false } };
+            // Solo Track 5 (Perc Audio Loop) so we measure purely the warped audio clip path
+            for (size_t i = 0; i < p.tracks.size(); ++i)
+            {
+                p.tracks[i].muted = (p.tracks[i].type != TrackType::Audio);
+                if (p.tracks[i].type == TrackType::Audio && !p.tracks[i].arrangementClips.empty())
+                    p.tracks[i].arrangementClips[0].warpParams.mode = WarpMode::Complex;
+            }
+        }, false);
+
+        engine.setPlayheadBeat(0.0);
+        engine.play();
+        juce::AudioBuffer<float> block(2, 256);
+        float* ptrs[2] = { block.getWritePointer(0), block.getWritePointer(1) };
+        bool finite = true;
+        double totalEnergy = 0.0;
+        int maxLat = 0;
+        for (int b = 0; b < 40; ++b)
+        {
+            block.clear();
+            engine.renderBlock(nullptr, 0, ptrs, 2, 256, true);
+            maxLat = std::max(maxLat, engine.getReportedWarpLatencySamples());
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 256; ++i)
+                {
+                    const float s = block.getSample(ch, i);
+                    if (!std::isfinite(s)) finite = false;
+                    totalEnergy += static_cast<double>(s) * s;
+                }
+        }
+        const double beatAfter = engine.getPlayheadBeat();
+        engine.stop();
+
+        // Scrub audition while stopped
+        engine.scrubToBeat(0.02);
+        block.clear();
+        engine.renderBlock(nullptr, 0, ptrs, 2, 256, false);
+        float scrubPeak = 0.0f;
+        for (int i = 0; i < 256; ++i)
+            scrubPeak = std::max(scrubPeak, std::abs(block.getSample(0, i)));
+
+        check(finite && totalEnergy > 1e-3 && beatAfter > 0.4 && maxLat > 0 && scrubPeak > 1e-4f,
+              "AudioEngine: renders warped audio under tempo automation, reports latency & scrubs when stopped");
+    }
+
+    // 6. ProjectSerializer v3 round-trip + v2 backwards compatibility
+    {
+        Project orig = Project::createEmptyProject();
+        orig.tempoMap = { { 0.0, 118.0, true }, { 8.0, 132.0, false } };
+        auto& tr = orig.tracks[0];
+        tr.tempoMode = TrackTempoMode::Follow;
+        tr.warpGroupId = 2;
+
+        Clip c;
+        c.id = "aud_v3_test";
+        c.name = "Vocals_ČĆŠŽĐ";
+        c.type = ClipType::Audio;
+        c.startBeat = 4.0;
+        c.startTimeSeconds = 2.033;
+        c.sourceBpm = 118.5;
+        c.warpEnabled = true;
+        c.warpParams.mode = WarpMode::ComplexPro;
+        c.warpParams.resolvedAutoMode = WarpMode::Tones;
+        c.warpParams.pitchSemitones = 3.0;
+        c.warpParams.pitchCents = -15.0;
+        c.warpParams.beatsPreserve = BeatsPreserve::Sixteenth;
+        c.warpParams.beatsLoopMode = BeatsLoopMode::BackAndForth;
+        c.warpParams.beatsEnvelope = 72.0f;
+        c.warpParams.tonesGrainSizeMs = 42.0f;
+        c.warpParams.textureGrainSizeMs = 115.0f;
+        c.warpParams.textureFluctuation = 64.0f;
+        c.warpParams.formantsPercent = 85.0f;
+        c.warpParams.formantEnvelope = 152.0f;
+        c.warpParams.transientSensitivity = 68.0f;
+        c.warpMap.initializeLinear(96000, 48000.0, 118.5, 0.0, true);
+        c.warpMap.addMarker(24000, 1.05, false);
+        c.warpMap.addMarker(48000, 2.0, false);
+        tr.arrangementClips.push_back(c);
+
+        const auto jsonV3 = ProjectSerializer::toJson(orig);
+        Project loaded;
+        juce::String err;
+        const bool okV3 = ProjectSerializer::fromJson(jsonV3, loaded, &err);
+        const bool matchV3 = okV3
+            && loaded.formatVersion == kProjectFormatVersion
+            && loaded.tempoMap.size() == 2 && loaded.tempoMap[0].linearRampToNext
+            && loaded.tracks[0].tempoMode == TrackTempoMode::Follow
+            && loaded.tracks[0].warpGroupId == 2
+            && !loaded.tracks[0].arrangementClips.empty()
+            && loaded.tracks[0].arrangementClips[0].warpParams.mode == WarpMode::ComplexPro
+            && std::abs(loaded.tracks[0].arrangementClips[0].warpParams.pitchSemitones - 3.0) < 1e-6
+            && std::abs(loaded.tracks[0].arrangementClips[0].warpParams.formantsPercent - 85.0f) < 1e-4f
+            && std::abs(loaded.tracks[0].arrangementClips[0].warpParams.formantEnvelope - 152.0f) < 1e-4f
+            && loaded.tracks[0].arrangementClips[0].warpMap.areBoundsLocked()
+            && loaded.tracks[0].arrangementClips[0].warpMap.getMarkers() == c.warpMap.getMarkers();
+
+        // Legacy v2 backwards compatibility check
+        const juce::String legacyV2Json =
+            "{\"format\":\"sluga-project\",\"version\":2,\"title\":\"Legacy V2\",\"bpm\":124.0,"
+            "\"tracks\":[{\"id\":\"t1\",\"name\":\"Old Audio\",\"type\":1,\"arrangementClips\":["
+            "{\"id\":\"c1\",\"name\":\"Loop\",\"type\":1,\"startBeat\":0.0,\"lengthBeats\":4.0}]}]}";
+        Project legacyLoaded;
+        const bool okV2 = ProjectSerializer::fromJson(legacyV2Json, legacyLoaded, &err)
+                       && legacyLoaded.formatVersion == 2
+                       && legacyLoaded.tracks.size() == 1
+                       && legacyLoaded.tracks[0].tempoMode == TrackTempoMode::Timestretch
+                       && legacyLoaded.tracks[0].arrangementClips.size() == 1
+                       && legacyLoaded.tracks[0].arrangementClips[0].warpEnabled;
+
+        check(matchV3 && okV2,
+              "ProjectSerializer: v3 warp state round-trip exact & v2 backwards compatibility preserved");
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -1937,7 +2335,7 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4 & 5) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4, 5 & 6) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
@@ -1945,6 +2343,7 @@ int runWarpTests()
     runBeatsEngineTests();
     runSpectralEngineTests();
     runTonesAndTextureTests();
+    runPhase6IntegrationTests();
     std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }

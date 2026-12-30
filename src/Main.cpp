@@ -131,6 +131,12 @@ public:
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_scrolled_arrangement.png"));
 
+            content->selectTrack(4);
+            content->setMainViewMode(sluga::MainViewMode::Arrangement);
+            content->setBottomTab(sluga::BottomTab::WarpEditor);
+            content->forceUiRefresh();
+            saveComponentPng(*content, outDir.getChildFile("preview_warp_editor.png"));
+
             engine.stop();
             content->markCleanShutdown();
             quit();

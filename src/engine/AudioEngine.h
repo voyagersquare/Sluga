@@ -4,6 +4,8 @@
 #include "dsp/Instruments.h"
 #include "engine/PluginHost.h"
 #include "model/DawModel.h"
+#include "warp/ClipWarpPlayer.h"
+#include "warp/TempoMap.h"
 
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -35,6 +37,7 @@ struct EngineTelemetry
     double playheadBeat = 0.0;
     double sampleRate = 48000.0;
     int bufferSize = 512;
+    int warpLatencySamples = 0;
     float cpuLoad = 0.0f;
     MeterSnapshot masterMeter;
     float limiterGrDb = 0.0f;
@@ -62,9 +65,17 @@ public:
 
     // Thread-safe project access & mutations
     Project getProjectCopy() const;
+    TempoMap getTempoMapCopy() const;
     void setProject(const Project& newProject, bool pushUndo = true, bool resetDirty = false);
     void mutateProject(const std::function<void(Project&)>& mutator, bool pushUndo = true);
     void clearUndoHistory();
+
+    // Fast lock-free RT warp parameter update during playback (no engine rebuild / no click)
+    void updateClipWarpParametersRealtime(int trackIndex, bool isSession, int clipIndex,
+                                          const WarpParameters& params, double sourceBpm);
+
+    // Reported algorithmic stretch engine latency (compensated by lookahead pre-roll in timeline playback)
+    int getReportedWarpLatencySamples() const noexcept { return reportedWarpLatencyAtomic.load(std::memory_order_relaxed); }
 
     bool isDirty() const { return projectRevisionAtomic.load(std::memory_order_relaxed) != savedRevisionAtomic.load(std::memory_order_relaxed); }
     void markProjectClean() { savedRevisionAtomic.store(projectRevisionAtomic.load(std::memory_order_relaxed), std::memory_order_relaxed); }
@@ -88,6 +99,7 @@ public:
     void toggleRecord();
     void returnToZero();
     void setPlayheadBeat(double beat);
+    void scrubToBeat(double beat); // Auditions a short smooth scrub window while stopped
     double getPlayheadBeat() const { return playheadBeatAtomic.load(std::memory_order_relaxed); }
     bool isPlaying() const { return playingAtomic.load(std::memory_order_relaxed); }
     bool isRecording() const { return recordingAtomic.load(std::memory_order_relaxed); }
@@ -135,6 +147,8 @@ public:
     void handleIncomingMidiMessage(juce::MidiInput* source, const juce::MidiMessage& message) override;
 
 private:
+    static constexpr int kMaxArrangementWarpPlayers = 16;
+
     struct TrackRuntime
     {
         SlugaPolySynth polySynth;
@@ -145,12 +159,23 @@ private:
         StudioVerb verb;
         StereoDelay delay;
 
+        // Preallocated real-time lock-free audio clip warp players (zero audio-thread allocations)
+        std::array<ClipWarpPlayer, kMaxArrangementWarpPlayers> arrangementWarpPlayers;
+        std::array<uint64_t, kMaxArrangementWarpPlayers> arrangementPlayerHashes {};
+        std::array<juce::String, kMaxArrangementWarpPlayers> arrangementPlayerIds;
+        int activeArrangementPlayerCount = 0;
+
+        ClipWarpPlayer sessionWarpPlayer;
+        uint64_t sessionPlayerHash = 0;
+        juce::String sessionPlayerClipId;
+
         double sessionPlayBeat = 0.0;
         std::array<bool, 128> activeNotes {};
         float peakL = 0.0f, peakR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
 
-        void prepare(double sr, int blockSize);
+        void prepare(double sr, int blockSize, StretchQualityMode quality = StretchQualityMode::RealTime);
         void resetAllNotes();
+        void resetWarpPlayers() noexcept;
     };
 
     struct LiveMidiEvent
@@ -162,6 +187,8 @@ private:
     };
 
     void ensureRuntimeCount(size_t count);
+    void rebuildTempoMapFromProject();
+    void syncWarpPlayersFromProject(StretchQualityMode quality = StretchQualityMode::RealTime);
     void drainLiveMidiQueue();
     void renderMetronome(juce::AudioBuffer<float>& masterBuf, double blockStartBeat, double blockEndBeat,
                          const Project& p, int numSamples);
@@ -174,6 +201,7 @@ private:
 
     mutable juce::CriticalSection projectLock;
     Project project;
+    TempoMap activeTempoMap;
     ProjectHistory history;
 
     std::vector<std::unique_ptr<TrackRuntime>> runtimes;
@@ -205,10 +233,14 @@ private:
     std::vector<float> recLeft;
     std::vector<float> recRight;
 
-    // Transport & dirty state atomics
+    // Transport, scrub & dirty state atomics
     std::atomic<bool> playingAtomic { false };
     std::atomic<bool> recordingAtomic { false };
     std::atomic<double> playheadBeatAtomic { 0.0 };
+    std::atomic<double> scrubBeatAtomic { 0.0 };
+    std::atomic<int> scrubRemainingSamplesAtomic { 0 };
+    std::atomic<int> scrubTotalSamplesAtomic { 2160 };
+    std::atomic<int> reportedWarpLatencyAtomic { 0 };
     std::atomic<int> selectedTrackIndexAtomic { 0 };
     std::atomic<uint64_t> projectRevisionAtomic { 0 };
     std::atomic<uint64_t> savedRevisionAtomic { 0 };
@@ -217,6 +249,7 @@ private:
 
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;
+    StretchQualityMode currentWarpQuality = StretchQualityMode::RealTime;
     bool wasPlayingPrevBlock = false;
     bool audioDeviceStarted = false;
 

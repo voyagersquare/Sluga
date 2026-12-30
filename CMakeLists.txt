@@ -105,6 +105,10 @@ add_library(SlugaCore STATIC
     src/warp/TonesEngine.cpp
     src/warp/TextureEngine.h
     src/warp/TextureEngine.cpp
+    src/warp/AudioQuantizer.h
+    src/warp/AudioQuantizer.cpp
+    src/warp/ClipWarpPlayer.h
+    src/warp/ClipWarpPlayer.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h
@@ -196,6 +200,8 @@ target_sources(Sluga PRIVATE
     src/ui/StepSequencerView.cpp
     src/ui/ConsoleMixerView.h
     src/ui/ConsoleMixerView.cpp
+    src/ui/WarpEditor.h
+    src/ui/WarpEditor.cpp
     src/ui/MainComponent.h
     src/ui/MainComponent.cpp
 )

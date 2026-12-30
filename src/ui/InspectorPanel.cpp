@@ -118,6 +118,23 @@ InspectorPanel::InspectorPanel(AudioEngine& engine) : audioEngine(engine)
         if (onProjectChanged) onProjectChanged();
     };
 
+    tempoModeBox.addItem("Don't Follow", 1);
+    tempoModeBox.addItem("Follow", 2);
+    tempoModeBox.addItem("Timestretch", 3);
+    tempoModeBox.onChange = [this] {
+        if (updatingUi) return;
+        const int id = tempoModeBox.getSelectedId();
+        if (id < 1 || id > 3) return;
+        const auto tm = static_cast<TrackTempoMode>(id - 1);
+        audioEngine.mutateProject([this, tm](Project& p) {
+            if (selectedTrack >= 0 && selectedTrack < static_cast<int>(p.tracks.size()))
+                p.tracks[static_cast<size_t>(selectedTrack)].tempoMode = tm;
+        }, true);
+        if (onInfoStatus) onInfoStatus("Updated Track Tempo Mode: " + tempoModeBox.getText());
+        if (onProjectChanged) onProjectChanged();
+    };
+    addAndMakeVisible(tempoModeBox);
+
     addDeviceBtn.setColour(juce::TextButton::buttonColourId, theme::bgElevated);
     addDeviceBtn.onClick = [this] { showAddDeviceMenu(); };
     addAndMakeVisible(addDeviceBtn);
@@ -163,6 +180,7 @@ void InspectorPanel::syncFromProject(const Project& project, int selectedTrackId
         if (!panSlider.isMouseButtonDown()) panSlider.setValue(t.pan, juce::dontSendNotification);
         if (!sendASlider.isMouseButtonDown()) sendASlider.setValue(t.sendADb, juce::dontSendNotification);
         if (!sendBSlider.isMouseButtonDown()) sendBSlider.setValue(t.sendBDb, juce::dontSendNotification);
+        tempoModeBox.setSelectedId(static_cast<int>(t.tempoMode) + 1, juce::dontSendNotification);
     }
 
     currentChords = MusicTheory::getDiatonicChords(project.keyRoot, project.keyScale, 3, false);
@@ -309,7 +327,13 @@ void InspectorPanel::resized()
     placeRow(sendASlider);
     placeRow(sendBSlider);
 
-    area.removeFromTop(6);
+    {
+        auto tRow = area.removeFromTop(22);
+        tRow.removeFromLeft(46);
+        tempoModeBox.setBounds(tRow);
+        area.removeFromTop(5);
+    }
+
     addDeviceBtn.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
 
@@ -375,16 +399,17 @@ void InspectorPanel::paint(juce::Graphics& g)
     g.drawText(typeLabel, badge, juce::Justification::centred, false);
 
     // Parameter labels aligned with sliders
-    auto drawParamLabel = [&](const juce::Slider& s, const juce::String& lbl, const juce::Colour& col) {
+    auto drawParamLabel = [&](const juce::Component& comp, const juce::String& lbl, const juce::Colour& col) {
         g.setColour(col);
         g.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
-        g.drawText(lbl, 8, s.getY(), 44, s.getHeight(), juce::Justification::centredLeft, false);
+        g.drawText(lbl, 8, comp.getY(), 44, comp.getHeight(), juce::Justification::centredLeft, false);
     };
     drawParamLabel(volSlider, "Vol", theme::textSecondary);
     drawParamLabel(trimSlider, "Trim", theme::accentAmber);
     drawParamLabel(panSlider, "Pan", theme::textSecondary);
     drawParamLabel(sendASlider, "Verb A", theme::textSecondary);
     drawParamLabel(sendBSlider, "Dly B", theme::textSecondary);
+    drawParamLabel(tempoModeBox, "Tempo", theme::accentCyan);
 
     // Inserts Chain Summary box
     if (insertsArea.getHeight() > 28)

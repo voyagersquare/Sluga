@@ -1,12 +1,15 @@
 #pragma once
 
 #include "model/MusicTheory.h"
+#include "warp/WarpMap.h"
+#include "warp/WarpTypes.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_core/juce_core.h>
 #include <juce_graphics/juce_graphics.h>
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -52,6 +55,17 @@ struct Clip
     double fadeOutBeats = 0.0;
     std::vector<MidiNote> notes;
     AudioBufferData audio;
+
+    // Warp & Timestretch state (Audio clips)
+    bool warpEnabled = true;
+    double startTimeSeconds = 0.0; // Anchor absolute time for TrackTempoMode::DontFollow
+    double sourceBpm = 120.0;
+    WarpParameters warpParams;
+    WarpMap warpMap;
+    AnalysisSummary analysisSummary;
+
+    void initializeWarpFromAudio(double fallbackBpm = 120.0, bool runAutoAnalysis = true);
+    uint64_t computeWarpConfigHash(double outputSampleRate, TrackTempoMode trackMode) const noexcept;
 };
 
 struct AutomationPoint
@@ -82,7 +96,7 @@ enum class DeviceType
     Vst3Plugin
 };
 
-constexpr int kProjectFormatVersion = 2;
+constexpr int kProjectFormatVersion = 3;
 
 struct DeviceState
 {
@@ -142,6 +156,10 @@ struct Track
     bool monitorInput = false;
     bool showAutomation = false;
 
+    // Warp track behavior on tempo changes & multi-track phase-locked drum grouping
+    TrackTempoMode tempoMode = TrackTempoMode::Timestretch;
+    int warpGroupId = 0; // 0 = ungrouped; > 0 = shared phase-locked drum group ID
+
     std::vector<DeviceState> devices;
     std::vector<Clip> arrangementClips;
     std::array<std::optional<Clip>, kNumSessionScenes> sessionClips;
@@ -166,6 +184,7 @@ struct TempoEvent
 {
     double beat = 0.0;
     double bpm = 120.0;
+    bool linearRampToNext = false;
 };
 
 struct ChordEvent

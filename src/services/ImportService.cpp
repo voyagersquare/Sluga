@@ -199,11 +199,13 @@ ImportResult ImportService::importAudioFilesSync(const std::vector<juce::File>& 
             c.name = item.clipName;
             c.type = ClipType::Audio;
             c.startBeat = opts.separateTrackPerFile ? std::max(0.0, opts.insertAtBeat) : cursorBeat;
+            c.startTimeSeconds = audioEngine.getTempoMapCopy().beatToSeconds(c.startBeat);
             c.lengthBeats = item.lengthBeats;
             c.loopLengthBeats = item.lengthBeats;
             c.looping = false;
             c.colour = tr.colour;
             c.audio = std::move(item.data);
+            c.initializeWarpFromAudio(p.bpm, true);
             tr.arrangementClips.push_back(std::move(c));
 
             if (!opts.separateTrackPerFile)

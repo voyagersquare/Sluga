@@ -36,7 +36,7 @@ bool beatInRange(double target, double a, double b)
 // =============================================================================
 // TrackRuntime
 // =============================================================================
-void AudioEngine::TrackRuntime::prepare(double sr, int blockSize)
+void AudioEngine::TrackRuntime::prepare(double sr, int blockSize, StretchQualityMode quality)
 {
     polySynth.prepare(sr, blockSize);
     drumRack.prepare(sr, blockSize);
@@ -45,6 +45,18 @@ void AudioEngine::TrackRuntime::prepare(double sr, int blockSize)
     compressor.prepare(sr, blockSize);
     verb.prepare(sr, blockSize);
     delay.prepare(sr, blockSize);
+
+    for (auto& player : arrangementWarpPlayers)
+        player.prepare(sr, blockSize, quality);
+    arrangementPlayerHashes.fill(0);
+    for (auto& id : arrangementPlayerIds)
+        id.clear();
+    activeArrangementPlayerCount = 0;
+
+    sessionWarpPlayer.prepare(sr, blockSize, quality);
+    sessionPlayerHash = 0;
+    sessionPlayerClipId.clear();
+
     resetAllNotes();
 }
 
@@ -53,6 +65,13 @@ void AudioEngine::TrackRuntime::resetAllNotes()
     polySynth.allNotesOff();
     drumRack.allNotesOff();
     activeNotes.fill(false);
+}
+
+void AudioEngine::TrackRuntime::resetWarpPlayers() noexcept
+{
+    for (int i = 0; i < activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
+        arrangementWarpPlayers[static_cast<size_t>(i)].resetPlaybackState();
+    sessionWarpPlayer.resetPlaybackState();
 }
 
 // =============================================================================
@@ -110,6 +129,8 @@ void AudioEngine::prepareOffline(double sampleRate, int blockSize)
     const juce::ScopedLock sl(projectLock);
     currentSampleRate = std::max(8000.0, sampleRate);
     currentBlockSize = std::max(64, blockSize);
+    scrubTotalSamplesAtomic.store(std::max(256, static_cast<int>(std::llround(currentSampleRate * 0.045))),
+                                  std::memory_order_relaxed);
 
     trackScratch.setSize(2, currentBlockSize);
     sendABuffer.setSize(2, currentBlockSize);
@@ -124,7 +145,10 @@ void AudioEngine::prepareOffline(double sampleRate, int blockSize)
 
     ensureRuntimeCount(project.tracks.size());
     for (auto& rt : runtimes)
-        rt->prepare(currentSampleRate, currentBlockSize);
+        rt->prepare(currentSampleRate, currentBlockSize, currentWarpQuality);
+
+    rebuildTempoMapFromProject();
+    syncWarpPlayersFromProject(currentWarpQuality);
 }
 
 void AudioEngine::ensureRuntimeCount(size_t count)
@@ -132,8 +156,147 @@ void AudioEngine::ensureRuntimeCount(size_t count)
     while (runtimes.size() < count)
     {
         auto rt = std::make_unique<TrackRuntime>();
-        rt->prepare(currentSampleRate, currentBlockSize);
+        rt->prepare(currentSampleRate, currentBlockSize, currentWarpQuality);
         runtimes.push_back(std::move(rt));
+    }
+}
+
+void AudioEngine::rebuildTempoMapFromProject()
+{
+    if (project.tempoMap.size() > 1)
+    {
+        std::vector<TempoMapPoint> pts;
+        pts.reserve(project.tempoMap.size());
+        for (const auto& te : project.tempoMap)
+            pts.push_back({ te.beat, te.bpm, te.linearRampToNext });
+        activeTempoMap.setPoints(pts);
+    }
+    else
+    {
+        const double bpm = std::clamp(project.bpm, kMinProjectBpm, kMaxProjectBpm);
+        activeTempoMap.setConstantBpm(bpm);
+        if (project.tempoMap.size() == 1)
+            project.tempoMap[0].bpm = bpm;
+    }
+}
+
+void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
+{
+    const bool qualityChanged = (quality != currentWarpQuality);
+    if (qualityChanged)
+    {
+        currentWarpQuality = quality;
+        for (auto& rt : runtimes)
+            rt->prepare(currentSampleRate, currentBlockSize, currentWarpQuality);
+    }
+
+    auto makeConfig = [this, quality](const Clip& clip, const Track& track, uint64_t& outCombinedHash) -> ClipWarpConfig
+    {
+        ClipWarpConfig cfg;
+        cfg.sourceBuffer = clip.audio.buffer;
+        cfg.sourceSampleRate = clip.audio.sampleRate > 0.0 ? clip.audio.sampleRate : currentSampleRate;
+        cfg.params = clip.warpParams;
+        cfg.tempoMode = track.tempoMode;
+        cfg.warpEnabled = clip.warpEnabled;
+        cfg.muted = clip.muted;
+        cfg.startBeat = clip.startBeat;
+        cfg.lengthBeats = clip.lengthBeats;
+        cfg.loopLengthBeats = clip.loopLengthBeats;
+        cfg.looping = clip.looping;
+        cfg.startTimeSeconds = clip.startTimeSeconds;
+        cfg.sourceBpm = std::clamp(clip.sourceBpm, kMinProjectBpm, kMaxProjectBpm);
+        cfg.gainDb = clip.gainDb;
+        cfg.fadeInBeats = clip.fadeInBeats;
+        cfg.fadeOutBeats = clip.fadeOutBeats;
+
+        if (!clip.warpMap.empty())
+        {
+            cfg.warpMap = clip.warpMap;
+        }
+        else if (clip.audio.isValid())
+        {
+            cfg.warpMap.initializeLinear(clip.audio.buffer->getNumSamples(), cfg.sourceSampleRate, cfg.sourceBpm, 0.0, true);
+        }
+
+        cfg.transientSamples.reserve(clip.analysisSummary.transients.size());
+        for (const auto& tr : clip.analysisSummary.transients)
+            cfg.transientSamples.push_back(tr.samplePosition);
+
+        uint64_t h = clip.computeWarpConfigHash(currentSampleRate, track.tempoMode);
+        auto mix = [&h](uint64_t v) noexcept {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<uint64_t>(std::llround(clip.startBeat * 1e6)));
+        mix(static_cast<uint64_t>(std::llround(clip.lengthBeats * 1e6)));
+        mix(static_cast<uint64_t>(std::llround(clip.loopLengthBeats * 1e6)));
+        mix(static_cast<uint64_t>(std::llround(clip.startTimeSeconds * 1e6)));
+        mix(static_cast<uint64_t>(std::llround(clip.gainDb * 1e3)));
+        mix(static_cast<uint64_t>(std::llround(clip.fadeInBeats * 1e5)));
+        mix(static_cast<uint64_t>(std::llround(clip.fadeOutBeats * 1e5)));
+        mix(clip.looping ? 1ULL : 0ULL);
+        mix(clip.muted ? 2ULL : 0ULL);
+        mix(static_cast<uint64_t>(quality));
+        cfg.configHash = h;
+        outCombinedHash = h;
+        return cfg;
+    };
+
+    ensureRuntimeCount(project.tracks.size());
+    for (size_t ti = 0; ti < project.tracks.size(); ++ti)
+    {
+        const auto& track = project.tracks[ti];
+        auto& rt = *runtimes[ti];
+
+        int slot = 0;
+        for (const auto& clip : track.arrangementClips)
+        {
+            if (clip.type != ClipType::Audio || !clip.audio.isValid())
+                continue;
+            if (slot >= kMaxArrangementWarpPlayers)
+                break;
+
+            uint64_t h = 0;
+            auto cfg = makeConfig(clip, track, h);
+            if (qualityChanged || rt.arrangementPlayerHashes[static_cast<size_t>(slot)] != h
+                || rt.arrangementPlayerIds[static_cast<size_t>(slot)] != clip.id)
+            {
+                rt.arrangementWarpPlayers[static_cast<size_t>(slot)].publishConfig(cfg);
+                rt.arrangementPlayerHashes[static_cast<size_t>(slot)] = h;
+                rt.arrangementPlayerIds[static_cast<size_t>(slot)] = clip.id;
+            }
+            ++slot;
+        }
+        // Clear any leftover inactive slots
+        for (int i = slot; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
+        {
+            ClipWarpConfig emptyCfg;
+            rt.arrangementWarpPlayers[static_cast<size_t>(i)].publishConfig(emptyCfg);
+            rt.arrangementPlayerHashes[static_cast<size_t>(i)] = 0;
+            rt.arrangementPlayerIds[static_cast<size_t>(i)].clear();
+        }
+        rt.activeArrangementPlayerCount = slot;
+
+        // Sync active session clip if it is Audio
+        if (track.activeSessionSlot >= 0 && track.activeSessionSlot < kNumSessionScenes
+            && track.sessionClips[static_cast<size_t>(track.activeSessionSlot)].has_value())
+        {
+            const auto& sClip = *track.sessionClips[static_cast<size_t>(track.activeSessionSlot)];
+            if (sClip.type == ClipType::Audio && sClip.audio.isValid())
+            {
+                uint64_t sh = 0;
+                auto sCfg = makeConfig(sClip, track, sh);
+                sCfg.startBeat = 0.0;
+                sCfg.looping = true;
+                sCfg.loopLengthBeats = std::max(0.5, sClip.loopLengthBeats);
+                sCfg.lengthBeats = 1.0e9; // Continuous session loop
+                if (qualityChanged || rt.sessionPlayerHash != sh || rt.sessionPlayerClipId != sClip.id)
+                {
+                    rt.sessionWarpPlayer.publishConfig(sCfg);
+                    rt.sessionPlayerHash = sh;
+                    rt.sessionPlayerClipId = sClip.id;
+                }
+            }
+        }
     }
 }
 
@@ -146,6 +309,12 @@ Project AudioEngine::getProjectCopy() const
     return project;
 }
 
+TempoMap AudioEngine::getTempoMapCopy() const
+{
+    const juce::ScopedLock sl(projectLock);
+    return activeTempoMap;
+}
+
 void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool resetDirty)
 {
     const juce::ScopedLock sl(projectLock);
@@ -155,13 +324,16 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool rese
     project = newProject;
     ensureRuntimeCount(project.tracks.size());
     for (auto& rt : runtimes)
+    {
         rt->resetAllNotes();
+        rt->resetWarpPlayers();
+    }
 
     const juce::File baseDir = project.projectDirectory.isNotEmpty()
         ? juce::File(project.projectDirectory)
         : juce::File();
 
-    // Reload any referenced audio files that aren't decoded in memory yet
+    // Reload any referenced audio files that aren't decoded in memory yet & initialize WarpMap if absent
     for (auto& track : project.tracks)
     {
         for (auto& clip : track.arrangementClips)
@@ -176,6 +348,8 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool rese
                         clip.audio.sourceFilePath = savedRel;
                 }
             }
+            if (clip.type == ClipType::Audio && clip.audio.isValid() && clip.warpMap.empty())
+                clip.initializeWarpFromAudio(project.bpm, true);
         }
 
         for (auto& opt : track.sessionClips)
@@ -190,11 +364,16 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool rese
                         opt->audio.sourceFilePath = savedRel;
                 }
             }
+            if (opt && opt->type == ClipType::Audio && opt->audio.isValid() && opt->warpMap.empty())
+                opt->initializeWarpFromAudio(project.bpm, true);
         }
     }
 
     if (selectedTrackIndexAtomic.load() >= static_cast<int>(project.tracks.size()))
         selectedTrackIndexAtomic.store(std::max(0, static_cast<int>(project.tracks.size()) - 1));
+
+    rebuildTempoMapFromProject();
+    syncWarpPlayersFromProject(currentWarpQuality);
 
     const uint64_t nextRev = projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed) + 1;
     if (resetDirty)
@@ -210,7 +389,64 @@ void AudioEngine::mutateProject(const std::function<void(Project&)>& mutator, bo
     ensureRuntimeCount(project.tracks.size());
     if (selectedTrackIndexAtomic.load() >= static_cast<int>(project.tracks.size()))
         selectedTrackIndexAtomic.store(std::max(0, static_cast<int>(project.tracks.size()) - 1));
+    rebuildTempoMapFromProject();
+    syncWarpPlayersFromProject(currentWarpQuality);
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioEngine::updateClipWarpParametersRealtime(int trackIndex, bool isSession, int clipIndex,
+                                                   const WarpParameters& params, double sourceBpm)
+{
+    const juce::ScopedLock sl(projectLock);
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(project.tracks.size()))
+        return;
+
+    auto& track = project.tracks[static_cast<size_t>(trackIndex)];
+    Clip* clip = nullptr;
+    if (isSession)
+    {
+        if (clipIndex >= 0 && clipIndex < kNumSessionScenes && track.sessionClips[static_cast<size_t>(clipIndex)].has_value())
+            clip = &(*track.sessionClips[static_cast<size_t>(clipIndex)]);
+    }
+    else
+    {
+        if (clipIndex >= 0 && clipIndex < static_cast<int>(track.arrangementClips.size()))
+            clip = &track.arrangementClips[static_cast<size_t>(clipIndex)];
+    }
+    if (clip == nullptr)
+        return;
+
+    const WarpMode oldEff = clip->warpParams.getEffectiveMode();
+    clip->warpParams = params;
+    clip->sourceBpm = std::clamp(sourceBpm, kMinProjectBpm, kMaxProjectBpm);
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+
+    const WarpMode newEff = clip->warpParams.getEffectiveMode();
+    if (oldEff != newEff)
+    {
+        // Mode switch requires off-RT engine preparation in idle triple-buffer slot
+        syncWarpPlayersFromProject(currentWarpQuality);
+        return;
+    }
+
+    // Same mode -> push scalar parameter update lock-free without resetting engine state
+    ensureRuntimeCount(project.tracks.size());
+    auto& rt = *runtimes[static_cast<size_t>(trackIndex)];
+    if (isSession)
+    {
+        rt.sessionWarpPlayer.updateParametersLockFree(params, clip->sourceBpm);
+    }
+    else
+    {
+        for (int i = 0; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
+        {
+            if (rt.arrangementPlayerIds[static_cast<size_t>(i)] == clip->id)
+            {
+                rt.arrangementWarpPlayers[static_cast<size_t>(i)].updateParametersLockFree(params, clip->sourceBpm);
+                break;
+            }
+        }
+    }
 }
 
 void AudioEngine::clearUndoHistory()
@@ -280,6 +516,8 @@ bool AudioEngine::undo()
         return false;
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
+    rebuildTempoMapFromProject();
+    syncWarpPlayersFromProject(currentWarpQuality);
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -295,6 +533,8 @@ bool AudioEngine::redo()
         return false;
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
+    rebuildTempoMapFromProject();
+    syncWarpPlayersFromProject(currentWarpQuality);
     projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -394,6 +634,7 @@ void AudioEngine::finishRecordingCommit()
         recClip.name = "Take " + juce::String(track.arrangementClips.size() + 1);
         recClip.type = ClipType::Audio;
         recClip.startBeat = recordStartBeat;
+        recClip.startTimeSeconds = activeTempoMap.beatToSeconds(recordStartBeat);
         const double seconds = static_cast<double>(numSamples) / currentSampleRate;
         recClip.lengthBeats = std::max(1.0, seconds * (project.bpm / 60.0));
         recClip.loopLengthBeats = recClip.lengthBeats;
@@ -402,7 +643,9 @@ void AudioEngine::finishRecordingCommit()
         recClip.audio.buffer = buf;
         recClip.audio.sampleRate = currentSampleRate;
         recClip.audio.rebuildPeaks();
+        recClip.initializeWarpFromAudio(project.bpm, true);
         track.arrangementClips.push_back(std::move(recClip));
+        syncWarpPlayersFromProject(currentWarpQuality);
     }
     recLeft.clear();
     recRight.clear();
@@ -418,6 +661,20 @@ void AudioEngine::setPlayheadBeat(double beat)
 {
     playheadBeatAtomic.store(std::max(0.0, beat), std::memory_order_relaxed);
     lastMetroStep = -1;
+}
+
+void AudioEngine::scrubToBeat(double beat)
+{
+    const double clamped = std::max(0.0, beat);
+    playheadBeatAtomic.store(clamped, std::memory_order_relaxed);
+    lastMetroStep = -1;
+    if (!isPlaying())
+    {
+        scrubBeatAtomic.store(clamped, std::memory_order_relaxed);
+        const int total = std::max(256, static_cast<int>(std::llround(currentSampleRate * 0.045)));
+        scrubTotalSamplesAtomic.store(total, std::memory_order_relaxed);
+        scrubRemainingSamplesAtomic.store(total, std::memory_order_release);
+    }
 }
 
 void AudioEngine::launchSessionClip(int trackIndex, int sceneIndex)
@@ -439,6 +696,8 @@ void AudioEngine::launchSessionClip(int trackIndex, int sceneIndex)
         ensureRuntimeCount(project.tracks.size());
         runtimes[static_cast<size_t>(trackIndex)]->sessionPlayBeat = 0.0;
         runtimes[static_cast<size_t>(trackIndex)]->resetAllNotes();
+        runtimes[static_cast<size_t>(trackIndex)]->sessionWarpPlayer.resetPlaybackState();
+        syncWarpPlayersFromProject(currentWarpQuality);
         playingAtomic.store(true, std::memory_order_relaxed);
     }
     else
@@ -455,7 +714,10 @@ void AudioEngine::stopSessionTrack(int trackIndex)
     project.tracks[static_cast<size_t>(trackIndex)].activeSessionSlot = -1;
     project.tracks[static_cast<size_t>(trackIndex)].queuedSessionSlot = -1;
     if (trackIndex < static_cast<int>(runtimes.size()))
+    {
         runtimes[static_cast<size_t>(trackIndex)]->resetAllNotes();
+        runtimes[static_cast<size_t>(trackIndex)]->sessionWarpPlayer.resetPlaybackState();
+    }
 }
 
 void AudioEngine::launchScene(int sceneIndex)
@@ -480,6 +742,7 @@ void AudioEngine::launchScene(int sceneIndex)
                 track.queuedSessionSlot = -1;
                 runtimes[i]->sessionPlayBeat = 0.0;
                 runtimes[i]->resetAllNotes();
+                runtimes[i]->sessionWarpPlayer.resetPlaybackState();
             }
             else
             {
@@ -491,12 +754,16 @@ void AudioEngine::launchScene(int sceneIndex)
             track.activeSessionSlot = -1;
             track.queuedSessionSlot = -1;
             runtimes[i]->resetAllNotes();
+            runtimes[i]->sessionWarpPlayer.resetPlaybackState();
         }
         else
         {
             track.queuedSessionSlot = -2; // Sentinel: stop on next quantize boundary
         }
     }
+
+    if (immediate)
+        syncWarpPlayersFromProject(currentWarpQuality);
 
     if (launchedAny)
         playingAtomic.store(true, std::memory_order_relaxed);
@@ -651,12 +918,14 @@ bool AudioEngine::importAudioFileToTrack(const juce::File& file, int trackIndex,
         c.name = file.getFileNameWithoutExtension();
         c.type = ClipType::Audio;
         c.startBeat = std::max(0.0, startBeat);
+        c.startTimeSeconds = activeTempoMap.beatToSeconds(c.startBeat);
         const double seconds = static_cast<double>(data.buffer->getNumSamples()) / data.sampleRate;
         c.lengthBeats = std::max(0.5, seconds * (p.bpm / 60.0));
         c.loopLengthBeats = c.lengthBeats;
         c.looping = false;
         c.colour = track.colour;
         c.audio = std::move(data);
+        c.initializeWarpFromAudio(p.bpm, true);
         track.arrangementClips.push_back(std::move(c));
     });
     return true;
@@ -682,8 +951,8 @@ bool AudioEngine::exportMasterWav(const juce::File& destFile, double startBeat, 
     prepareOffline(exportSampleRate, blockSize);
     setPlayheadBeat(startBeat);
 
-    const double bpm = getProjectCopy().bpm;
-    const double totalSeconds = ((endBeat - startBeat) * 60.0) / std::clamp(bpm, 40.0, 260.0);
+    const TempoMap exportTempo = getTempoMapCopy();
+    const double totalSeconds = std::max(0.01, exportTempo.beatToSeconds(endBeat) - exportTempo.beatToSeconds(startBeat));
     const int totalSamples = std::max(blockSize, static_cast<int>(std::ceil(totalSeconds * exportSampleRate)));
 
     juce::WavAudioFormat wavFormat;
@@ -712,12 +981,15 @@ bool AudioEngine::exportMasterWav(const juce::File& destFile, double startBeat, 
         return false;
     }
 
-    // Temporarily disable loop during linear export & stop session overrides so arrangement prints cleanly
+    // Temporarily disable loop and switch all warp players to HighQualityOffline for export
     bool prevLoop = true;
     {
         const juce::ScopedLock sl(projectLock);
         prevLoop = project.loopEnabled;
         project.loopEnabled = false;
+        syncWarpPlayersFromProject(StretchQualityMode::HighQualityOffline);
+        for (auto& rt : runtimes)
+            rt->resetWarpPlayers();
     }
 
     playingAtomic.store(true, std::memory_order_relaxed);
@@ -737,6 +1009,7 @@ bool AudioEngine::exportMasterWav(const juce::File& destFile, double startBeat, 
     {
         const juce::ScopedLock sl(projectLock);
         project.loopEnabled = prevLoop;
+        syncWarpPlayersFromProject(StretchQualityMode::RealTime);
     }
 
     writer.reset();
@@ -856,16 +1129,21 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
     if (!playing && wasPlayingPrevBlock)
     {
         for (auto& rt : runtimes)
+        {
             rt->resetAllNotes();
+            rt->resetWarpPlayers();
+        }
     }
     wasPlayingPrevBlock = playing;
 
-    const double bpm = std::clamp(project.bpm, 40.0, 260.0);
-    const double beatsPerSample = bpm / (60.0 * currentSampleRate);
-    const double blockBeats = beatsPerSample * static_cast<double>(numSamples);
-
+    // Advance playhead via TempoMap (supports both constant BPM and stepped/ramped tempo automation)
     double curBeat = playheadBeatAtomic.load(std::memory_order_relaxed);
-    double nextBeat = playing ? (curBeat + blockBeats) : curBeat;
+    const double curSec = activeTempoMap.beatToSeconds(curBeat);
+    const double nextSec = curSec + static_cast<double>(numSamples) / currentSampleRate;
+    const double rawNextBeat = playing ? activeTempoMap.secondsToBeat(nextSec) : curBeat;
+    const double blockBeats = playing ? std::max(0.0, rawNextBeat - curBeat) : 0.0;
+    const double bpm = activeTempoMap.bpmAtBeat(curBeat + 0.5 * blockBeats);
+    double nextBeat = rawNextBeat;
 
     // Handle loop wrap cleanly
     bool wrappedLoop = false;
@@ -897,12 +1175,14 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
                     tr.queuedSessionSlot = -1;
                     runtimes[i]->sessionPlayBeat = 0.0;
                     runtimes[i]->resetAllNotes();
+                    runtimes[i]->sessionWarpPlayer.resetPlaybackState();
                 }
                 else if (tr.queuedSessionSlot == -2)
                 {
                     tr.activeSessionSlot = -1;
                     tr.queuedSessionSlot = -1;
                     runtimes[i]->resetAllNotes();
+                    runtimes[i]->sessionWarpPlayer.resetPlaybackState();
                 }
             }
         }
@@ -921,6 +1201,12 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
         }
     }
 
+    // Scrub state check (when stopped and user drags playhead / WarpEditor scrub ruler)
+    int scrubRem = (!playing) ? scrubRemainingSamplesAtomic.load(std::memory_order_acquire) : 0;
+    const int scrubTotal = scrubTotalSamplesAtomic.load(std::memory_order_relaxed);
+    const double scrubBeat = scrubBeatAtomic.load(std::memory_order_relaxed);
+    const int scrubAge = std::max(0, scrubTotal - scrubRem);
+
     // Check if any track is soloed (for Fender Studio Pro 8.2 Dim Solo!)
     bool anySolo = false;
     for (const auto& t : project.tracks)
@@ -929,6 +1215,8 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
     sendABuffer.clear(0, numSamples);
     sendBBuffer.clear(0, numSamples);
     masterScratch.clear(0, numSamples);
+
+    int maxReportedWarpLatency = 0;
 
     // -------------------------------------------------------------------------
     // Process Each Track
@@ -949,81 +1237,37 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
             trackScratch.addFrom(1, 0, inR, numSamples);
         }
 
-        // 2. Schedule MIDI & Audio Clips (Session Clip overrides Arrangement per track like Ableton Live 12!)
+        // 2. Schedule MIDI & Warped Audio Clips (Session Clip overrides Arrangement per track!)
         if (playing)
         {
-            auto triggerClipEvents = [&](const Clip& clip, double localStart, double localEnd, bool looped, double loopLen) {
-                if (clip.muted)
+            auto triggerMidiClip = [&](const Clip& clip, double localStart, double localEnd, bool looped, double loopLen) {
+                if (clip.muted || clip.type != ClipType::Midi)
                     return;
 
-                if (clip.type == ClipType::Midi)
+                const double effectiveLoop = (looped && loopLen > 0.05) ? loopLen : std::max(0.25, clip.lengthBeats);
+                const double a = wrapBeat(localStart, effectiveLoop);
+                const double span = std::max(0.0, localEnd - localStart);
+                const double b = a + span;
+
+                for (const auto& note : clip.notes)
                 {
-                    const double effectiveLoop = (looped && loopLen > 0.05) ? loopLen : std::max(0.25, clip.lengthBeats);
-                    const double a = wrapBeat(localStart, effectiveLoop);
-                    const double span = std::max(0.0, localEnd - localStart);
-                    const double b = a + span;
+                    const double noteStart = wrapBeat(note.startBeat, effectiveLoop);
+                    const double noteEnd = wrapBeat(note.startBeat + note.lengthBeats, effectiveLoop);
 
-                    for (const auto& note : clip.notes)
+                    auto hitWindow = [&](double t) -> bool {
+                        return beatInRange(t, a, b) || (b > effectiveLoop && beatInRange(t + effectiveLoop, a, b));
+                    };
+
+                    if (hitWindow(noteStart))
                     {
-                        const double noteStart = wrapBeat(note.startBeat, effectiveLoop);
-                        const double noteEnd = wrapBeat(note.startBeat + note.lengthBeats, effectiveLoop);
-
-                        auto hitWindow = [&](double t) -> bool {
-                            return beatInRange(t, a, b) || (b > effectiveLoop && beatInRange(t + effectiveLoop, a, b));
-                        };
-
-                        if (hitWindow(noteStart))
-                        {
-                            rt.polySynth.noteOn(note.pitch, note.velocity);
-                            rt.drumRack.noteOn(note.pitch, note.velocity);
-                            rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = true;
-                        }
-                        if (hitWindow(noteEnd) && rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))])
-                        {
-                            rt.polySynth.noteOff(note.pitch);
-                            rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = false;
-                        }
+                        rt.polySynth.noteOn(note.pitch, note.velocity);
+                        rt.drumRack.noteOn(note.pitch, note.velocity);
+                        rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = true;
                     }
-                }
-                else if (clip.type == ClipType::Audio && clip.audio.isValid())
-                {
-                    const double secPerBeat = 60.0 / bpm;
-                    const double clipGain = dbToGain(clip.gainDb);
-                    const int srcLen = clip.audio.buffer->getNumSamples();
-                    const int srcCh = clip.audio.buffer->getNumChannels();
-                    const double rateRatio = clip.audio.sampleRate / currentSampleRate;
-
-                    float* dstL = trackScratch.getWritePointer(0);
-                    float* dstR = trackScratch.getWritePointer(1);
-
-                    for (int s = 0; s < numSamples; ++s)
+                    if (hitWindow(noteEnd) && rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))])
                     {
-                        const double bNow = localStart + s * beatsPerSample;
-                        if (!looped && (bNow < 0.0 || bNow >= clip.lengthBeats))
-                            continue;
-
-                        const double effBeat = (looped && loopLen > 0.05) ? wrapBeat(bNow, loopLen) : bNow;
-                        const double srcPos = effBeat * secPerBeat * clip.audio.sampleRate;
-                        const int i0 = static_cast<int>(srcPos);
-                        if (i0 < 0 || i0 + 1 >= srcLen)
-                            continue;
-
-                        const float frac = static_cast<float>(srcPos - i0);
-                        float fade = 1.0f;
-                        if (clip.fadeInBeats > 0.001 && effBeat < clip.fadeInBeats)
-                            fade *= static_cast<float>(effBeat / clip.fadeInBeats);
-                        if (clip.fadeOutBeats > 0.001 && (clip.lengthBeats - effBeat) < clip.fadeOutBeats)
-                            fade *= static_cast<float>(std::max(0.0, clip.lengthBeats - effBeat) / clip.fadeOutBeats);
-
-                        const float g = static_cast<float>(clipGain) * fade;
-                        const float sL = clip.audio.buffer->getSample(0, i0) * (1.0f - frac)
-                                       + clip.audio.buffer->getSample(0, i0 + 1) * frac;
-                        const int rIdx = srcCh > 1 ? 1 : 0;
-                        const float sR = clip.audio.buffer->getSample(rIdx, i0) * (1.0f - frac)
-                                       + clip.audio.buffer->getSample(rIdx, i0 + 1) * frac;
-                        dstL[s] += sL * g;
-                        dstR[s] += sR * g;
-                        (void)rateRatio;
+                        rt.polySynth.noteOff(note.pitch);
+                        rt.activeNotes[static_cast<size_t>(std::clamp(note.pitch, 0, 127))] = false;
                     }
                 }
             };
@@ -1034,7 +1278,21 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
                 const auto& clip = *track.sessionClips[static_cast<size_t>(track.activeSessionSlot)];
                 const double sStart = rt.sessionPlayBeat;
                 const double sEnd = sStart + blockBeats;
-                triggerClipEvents(clip, sStart, sEnd, true, std::max(0.5, clip.loopLengthBeats));
+                if (clip.type == ClipType::Midi)
+                {
+                    triggerMidiClip(clip, sStart, sEnd, true, std::max(0.5, clip.loopLengthBeats));
+                }
+                else if (clip.type == ClipType::Audio && clip.audio.isValid())
+                {
+                    rt.sessionWarpPlayer.renderBlock(trackScratch.getWritePointer(0),
+                                                     trackScratch.getWritePointer(1),
+                                                     numSamples,
+                                                     sStart,
+                                                     activeTempoMap,
+                                                     false);
+                    maxReportedWarpLatency = std::max(maxReportedWarpLatency,
+                                                      rt.sessionWarpPlayer.getReportedEngineLatencySamples());
+                }
                 rt.sessionPlayBeat = wrapBeat(sEnd, std::max(0.5, clip.loopLengthBeats));
             }
             else
@@ -1042,16 +1300,39 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
                 if (wrappedLoop)
                     rt.resetAllNotes();
 
+                // MIDI arrangement clips
                 for (const auto& clip : track.arrangementClips)
                 {
+                    if (clip.type != ClipType::Midi)
+                        continue;
                     const double clipEnd = clip.startBeat + clip.lengthBeats;
                     if (curBeat + blockBeats <= clip.startBeat || curBeat >= clipEnd)
                         continue;
 
                     const double localStart = std::max(0.0, curBeat - clip.startBeat);
                     const double localEnd = std::min(clip.lengthBeats, (curBeat + blockBeats) - clip.startBeat);
-                    triggerClipEvents(clip, localStart, localEnd, clip.looping, clip.loopLengthBeats);
+                    triggerMidiClip(clip, localStart, localEnd, clip.looping, clip.loopLengthBeats);
                 }
+
+                // Warped / Followed / Unwarped Audio arrangement clips via lock-free ClipWarpPlayer
+                float* dstL = trackScratch.getWritePointer(0);
+                float* dstR = trackScratch.getWritePointer(1);
+                for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
+                {
+                    auto& player = rt.arrangementWarpPlayers[static_cast<size_t>(pi)];
+                    if (player.renderBlock(dstL, dstR, numSamples, curBeat, activeTempoMap, wrappedLoop))
+                        maxReportedWarpLatency = std::max(maxReportedWarpLatency, player.getReportedEngineLatencySamples());
+                }
+            }
+        }
+        else if (scrubRem > 0 && !offlineMode)
+        {
+            float* dstL = trackScratch.getWritePointer(0);
+            float* dstR = trackScratch.getWritePointer(1);
+            for (int pi = 0; pi < rt.activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
+            {
+                rt.arrangementWarpPlayers[static_cast<size_t>(pi)].renderScrubBlock(
+                    dstL, dstR, numSamples, scrubBeat, scrubAge, scrubTotal);
             }
         }
 
@@ -1233,6 +1514,10 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
 
     if (playing)
         playheadBeatAtomic.store(nextBeat, std::memory_order_relaxed);
+    else if (scrubRem > 0)
+        scrubRemainingSamplesAtomic.store(std::max(0, scrubRem - numSamples), std::memory_order_release);
+
+    reportedWarpLatencyAtomic.store(maxReportedWarpLatency, std::memory_order_relaxed);
 
     const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - tStart;
     const double budgetMs = (static_cast<double>(numSamples) / currentSampleRate) * 1000.0;
@@ -1282,6 +1567,7 @@ EngineTelemetry AudioEngine::getTelemetry() const
     t.playheadBeat = playheadBeatAtomic.load(std::memory_order_relaxed);
     t.sampleRate = currentSampleRate;
     t.bufferSize = currentBlockSize;
+    t.warpLatencySamples = reportedWarpLatencyAtomic.load(std::memory_order_relaxed);
     t.cpuLoad = cpuLoadAtomic.load(std::memory_order_relaxed);
     t.masterMeter.peakL = masterPeakL.load(std::memory_order_relaxed);
     t.masterMeter.peakR = masterPeakR.load(std::memory_order_relaxed);

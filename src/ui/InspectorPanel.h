@@ -39,6 +39,7 @@ private:
     juce::Slider panSlider;
     juce::Slider sendASlider;
     juce::Slider sendBSlider;
+    juce::ComboBox tempoModeBox;
 
     juce::TextButton addDeviceBtn { "+ Add FX / Amp / VST3" };
 
