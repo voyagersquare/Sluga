@@ -22,6 +22,12 @@ public:
                                     const juce::String& utf8Content,
                                     juce::String& errorOut);
 
+    // Atomically replaces targetFile with tempFile (MoveFileExW on Windows, rename on POSIX).
+    // Deletes tempFile on failure and sets a user-friendly error message.
+    static bool atomicReplaceFile(const juce::File& tempFile,
+                                  const juce::File& targetFile,
+                                  juce::String& errorOut);
+
     // Writes binary data atomically (used for MIDI files and cache files).
     static bool atomicWriteBinaryFile(const juce::File& targetFile,
                                       const void* data,

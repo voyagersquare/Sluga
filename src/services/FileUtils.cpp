@@ -1,8 +1,12 @@
 #include "services/FileUtils.h"
 
 #include <random>
+#include <string>
 
 #if JUCE_WINDOWS
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <windows.h>
 #else
   #include <cerrno>
@@ -18,14 +22,17 @@ juce::String FileUtils::toPlatformLongPath(const juce::File& file)
 {
     const auto full = file.getFullPathName();
 #if JUCE_WINDOWS
-    if (full.length() >= 240 && !full.startsWith("\\\\?\\"))
+    const auto normalized = full.replaceCharacter('/', '\\');
+    if (normalized.length() >= 240 && !normalized.startsWith("\\\\?\\"))
     {
-        if (full.startsWith("\\\\"))
-            return "\\\\?\\UNC\\" + full.substring(2);
-        return "\\\\?\\" + full;
+        if (normalized.startsWith("\\\\"))
+            return "\\\\?\\UNC\\" + normalized.substring(2);
+        return "\\\\?\\" + normalized;
     }
-#endif
+    return normalized;
+#else
     return full;
+#endif
 }
 
 juce::String FileUtils::sanitizeFileName(const juce::String& rawName)
@@ -65,6 +72,47 @@ juce::String FileUtils::diagnoseWriteFailure(const juce::File& targetFile, juce:
         return "Nema dozvole za pisanje u mapu: " + parent.getFullPathName();
 
     return "Datoteka je mozda zakljucana u drugom programu ili disk nije dostupan: " + targetFile.getFullPathName();
+}
+
+bool FileUtils::atomicReplaceFile(const juce::File& tempFile,
+                                  const juce::File& targetFile,
+                                  juce::String& errorOut)
+{
+#if JUCE_WINDOWS
+    const juce::String srcLongPath = toPlatformLongPath(tempFile);
+    const juce::String dstLongPath = toPlatformLongPath(targetFile);
+    const std::wstring srcW(srcLongPath.toWideCharPointer());
+    const std::wstring dstW(dstLongPath.toWideCharPointer());
+    if (!MoveFileExW(srcW.c_str(), dstW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        const DWORD errCode = GetLastError();
+        tempFile.deleteFile();
+        if (errCode == ERROR_SHARING_VIOLATION || errCode == ERROR_LOCK_VIOLATION)
+            errorOut = "Datoteka je zakljucana u drugom programu: " + targetFile.getFileName();
+        else if (errCode == ERROR_ACCESS_DENIED)
+            errorOut = "Pristup odbijen (nema dozvole za zamjenu datoteke): " + targetFile.getFullPathName();
+        else if (errCode == ERROR_DISK_FULL || errCode == ERROR_HANDLE_DISK_FULL)
+            errorOut = "Disk je pun pri zamjeni datoteke: " + targetFile.getFullPathName();
+        else
+            errorOut = "Zamjena datoteke nije uspjela (Windows error " + juce::String(static_cast<int>(errCode)) + ").";
+        return false;
+    }
+    return true;
+#else
+    if (std::rename(tempFile.getFullPathName().toRawUTF8(), targetFile.getFullPathName().toRawUTF8()) != 0)
+    {
+        const int err = errno;
+        tempFile.deleteFile();
+        if (err == ENOSPC)
+            errorOut = "Disk je pun pri spremanju datoteke: " + targetFile.getFullPathName();
+        else if (err == EACCES || err == EPERM || err == EROFS)
+            errorOut = "Nema dozvole za pisanje ili je disk samo za citanje: " + targetFile.getFullPathName();
+        else
+            errorOut = "Atomska zamjena datoteke nije uspjela: " + juce::String(std::strerror(err));
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool FileUtils::atomicWriteBinaryFile(const juce::File& targetFile,
@@ -122,39 +170,7 @@ bool FileUtils::atomicWriteBinaryFile(const juce::File& targetFile,
         return false;
     }
 
-#if JUCE_WINDOWS
-    const auto srcW = toPlatformLongPath(tempFile).toWideCharPointer();
-    const auto dstW = toPlatformLongPath(targetFile).toWideCharPointer();
-    if (!MoveFileExW(srcW, dstW, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    {
-        const DWORD errCode = GetLastError();
-        tempFile.deleteFile();
-        if (errCode == ERROR_SHARING_VIOLATION || errCode == ERROR_LOCK_VIOLATION)
-            errorOut = "Datoteka je zakljucana u drugom programu: " + targetFile.getFileName();
-        else if (errCode == ERROR_ACCESS_DENIED)
-            errorOut = "Pristup odbijen (nema dozvole za zamjenu datoteke): " + targetFile.getFullPathName();
-        else if (errCode == ERROR_DISK_FULL || errCode == ERROR_HANDLE_DISK_FULL)
-            errorOut = "Disk je pun pri zamjeni datoteke: " + targetFile.getFullPathName();
-        else
-            errorOut = "Zamjena datoteke nije uspjela (Windows error " + juce::String(static_cast<int>(errCode)) + ").";
-        return false;
-    }
-    return true;
-#else
-    if (std::rename(tempFile.getFullPathName().toRawUTF8(), targetFile.getFullPathName().toRawUTF8()) != 0)
-    {
-        const int err = errno;
-        tempFile.deleteFile();
-        if (err == ENOSPC)
-            errorOut = "Disk je pun pri spremanju datoteke: " + targetFile.getFullPathName();
-        else if (err == EACCES || err == EPERM || err == EROFS)
-            errorOut = "Nema dozvole za pisanje ili je disk samo za citanje: " + targetFile.getFullPathName();
-        else
-            errorOut = "Atomska zamjena datoteke nije uspjela: " + juce::String(std::strerror(err));
-        return false;
-    }
-    return true;
-#endif
+    return atomicReplaceFile(tempFile, targetFile, errorOut);
 }
 
 bool FileUtils::atomicWriteTextFile(const juce::File& targetFile,

@@ -190,15 +190,7 @@ bool ExportService::writeEncodedAudioFile(const juce::AudioBuffer<float>& buffer
             tmpWav.deleteFile();
         }
 
-        juce::MemoryBlock mp3Bytes;
-        if (!tmpMp3.loadFileAsData(mp3Bytes))
-        {
-            tmpMp3.deleteFile();
-            errorOut = "Neuspjelo citanje privremene MP3 datoteke.";
-            return false;
-        }
-        tmpMp3.deleteFile();
-        return FileUtils::atomicWriteBinaryFile(destFile, mp3Bytes.getData(), mp3Bytes.getSize(), errorOut);
+        return FileUtils::atomicReplaceFile(tmpMp3, destFile, errorOut);
     }
 
     const juce::File tmpOut = destFile.getParentDirectory().getChildFile("." + destFile.getFileName() + ".tmp_export");
@@ -243,15 +235,7 @@ bool ExportService::writeEncodedAudioFile(const juce::AudioBuffer<float>& buffer
         }
     }
 
-    juce::MemoryBlock bytes;
-    if (!tmpOut.loadFileAsData(bytes))
-    {
-        tmpOut.deleteFile();
-        errorOut = "Greska pri finalizaciji eksportirane audio datoteke.";
-        return false;
-    }
-    tmpOut.deleteFile();
-    return FileUtils::atomicWriteBinaryFile(destFile, bytes.getData(), bytes.getSize(), errorOut);
+    return FileUtils::atomicReplaceFile(tmpOut, destFile, errorOut);
 }
 
 bool ExportService::renderSinglePass(const Project& projectSnapshot,

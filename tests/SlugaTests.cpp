@@ -22,7 +22,7 @@ namespace
 {
 int gFailures = 0;
 
-void check(bool cond, const char* msg)
+void check(bool cond, const char* msg, const juce::String& detail = {})
 {
     if (cond)
     {
@@ -30,7 +30,10 @@ void check(bool cond, const char* msg)
     }
     else
     {
-        std::cerr << "[FAIL] " << msg << "\n";
+        std::cerr << "[FAIL] " << msg;
+        if (detail.isNotEmpty())
+            std::cerr << " -> " << detail.toStdString();
+        std::cerr << "\n";
         ++gFailures;
     }
 }
@@ -203,6 +206,17 @@ int main()
         ImportService importer(engine, pm, prefs);
         ExportService exporter(engine, prefs);
 
+        // 0. FileUtils atomic write & replace with Croatian Unicode
+        {
+            const juce::String uFile = juce::String::fromUTF8("\xc4\x8d\xc4\x87\xc5\xa1\xc5\xbe\xc4\x91_atomski.txt");
+            const auto target = sandbox.getChildFile(uFile);
+            juce::String err;
+            const bool w1 = FileUtils::atomicWriteTextFile(target, "v1", err);
+            const bool w2 = w1 && FileUtils::atomicWriteTextFile(target, "v2_unicode", err);
+            check(w2 && target.loadFileAsString() == "v2_unicode",
+                  "FileUtils: atomicWriteTextFile & atomicReplaceFile work cleanly with Unicode paths", err);
+        }
+
         // 1. Preferences persistence
         {
             AppPreferences ap = prefs.get();
@@ -212,7 +226,7 @@ int main()
             ap.defaultBitDepth = 32;
             ap.defaultProjectsRoot = sandbox.getChildFile("Projects").getFullPathName();
             juce::String err;
-            check(prefs.set(ap, &err), "Preferences: saves settings atomically");
+            check(prefs.set(ap, &err), "Preferences: saves settings atomically", err);
             PreferencesManager prefsReloaded(sandbox.getChildFile("prefs.json"));
             const auto reloaded = prefsReloaded.get();
             check(reloaded.autoSaveIntervalMinutes == 7 && reloaded.maxBackupCount == 10
@@ -232,7 +246,7 @@ int main()
             opts.timeSigNumerator = 6;
             opts.timeSigDenominator = 8;
             juce::String err;
-            check(pm.createNewProject(opts, err), "New Project: creates project with Unicode Croatian characters (c,c,s,z,d)");
+            check(pm.createNewProject(opts, err), "New Project: creates project with Unicode Croatian characters (c,c,s,z,d)", err);
             const auto projDir = pm.getCurrentProjectDirectory();
             check(projDir.getChildFile("Audio").isDirectory()
                       && projDir.getChildFile("MIDI").isDirectory()

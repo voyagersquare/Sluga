@@ -3,6 +3,9 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #if JUCE_WINDOWS
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
   #include <windows.h>
   #include <dwmapi.h>
 #endif
