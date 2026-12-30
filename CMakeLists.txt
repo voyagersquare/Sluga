@@ -61,6 +61,10 @@ add_library(SlugaCore STATIC
     src/warp/IStretchEngine.cpp
     src/warp/RePitchEngine.h
     src/warp/RePitchEngine.cpp
+    src/warp/TransientAnalyzer.h
+    src/warp/TransientAnalyzer.cpp
+    src/warp/BeatsEngine.h
+    src/warp/BeatsEngine.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h

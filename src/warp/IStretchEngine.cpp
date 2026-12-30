@@ -1,4 +1,5 @@
 #include "warp/IStretchEngine.h"
+#include "warp/BeatsEngine.h"
 #include "warp/RePitchEngine.h"
 
 #include <algorithm>
@@ -104,11 +105,12 @@ std::unique_ptr<IStretchEngine> createStretchEngine(WarpMode mode)
 {
     switch (mode)
     {
+        case WarpMode::Beats:
+            return std::make_unique<BeatsEngine>();
         case WarpMode::RePitch:
             return std::make_unique<RePitchEngine>();
-        // Remaining modes (Beats, Complex/ComplexPro via Rubber Band R3, Tones, Texture)
-        // are registered in Phases 3, 4, and 5; fallback cleanly to RePitch in Phase 2.
-        case WarpMode::Beats:
+        // Remaining modes (Complex/ComplexPro via Rubber Band R3, Tones, Texture)
+        // are registered in Phases 4 and 5; fallback cleanly to RePitch until then.
         case WarpMode::Tones:
         case WarpMode::Texture:
         case WarpMode::Complex:

@@ -1,6 +1,8 @@
+#include "warp/BeatsEngine.h"
 #include "warp/IStretchEngine.h"
 #include "warp/RePitchEngine.h"
 #include "warp/TempoMap.h"
+#include "warp/TransientAnalyzer.h"
 #include "warp/WarpMap.h"
 #include "warp/WarpTypes.h"
 
@@ -619,6 +621,513 @@ void runRePitchEngineTests()
     }
 }
 
+void addKickHit(juce::AudioBuffer<float>& buf, int startSample, double sr, float amp = 0.9f)
+{
+    const int len = static_cast<int>(sr * 0.22);
+    double phase = 0.0;
+    for (int i = 0; i < len && startSample + i < buf.getNumSamples(); ++i)
+    {
+        const double t = static_cast<double>(i) / sr;
+        const double freq = 52.0 + 130.0 * std::exp(-t * 36.0);
+        phase += kTwoPi * freq / sr;
+        const float attack = (i < 16) ? (static_cast<float>(i) / 16.0f) : 1.0f;
+        const float env = amp * attack * static_cast<float>(std::exp(-t * 14.0));
+        const float s = env * static_cast<float>(std::sin(phase));
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            buf.addSample(ch, startSample + i, s);
+    }
+}
+
+void addSnareHit(juce::AudioBuffer<float>& buf, int startSample, double sr, float amp = 0.75f, uint32_t seed = 1337u)
+{
+    const int len = static_cast<int>(sr * 0.18);
+    uint32_t rng = seed;
+    for (int i = 0; i < len && startSample + i < buf.getNumSamples(); ++i)
+    {
+        const double t = static_cast<double>(i) / sr;
+        rng = rng * 1664525u + 1013904223u;
+        const float noise = (static_cast<float>(rng >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+        const float body = static_cast<float>(std::sin(kTwoPi * 195.0 * t)) * static_cast<float>(std::exp(-t * 28.0));
+        const float attack = (i < 12) ? (static_cast<float>(i) / 12.0f) : 1.0f;
+        const float env = amp * attack * static_cast<float>(std::exp(-t * 18.0));
+        const float s = env * (0.65f * noise + 0.35f * body);
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            buf.addSample(ch, startSample + i, s);
+    }
+}
+
+void addHatHit(juce::AudioBuffer<float>& buf, int startSample, double sr, float amp = 0.4f, uint32_t seed = 4242u)
+{
+    const int len = static_cast<int>(sr * 0.06);
+    uint32_t rng = seed;
+    float prev = 0.0f;
+    for (int i = 0; i < len && startSample + i < buf.getNumSamples(); ++i)
+    {
+        const double t = static_cast<double>(i) / sr;
+        rng = rng * 1664525u + 1013904223u;
+        const float raw = (static_cast<float>(rng >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+        const float hp = raw - 0.9f * prev;
+        prev = raw;
+        const float attack = (i < 8) ? (static_cast<float>(i) / 8.0f) : 1.0f;
+        const float s = amp * attack * static_cast<float>(std::exp(-t * 55.0)) * hp;
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            buf.addSample(ch, startSample + i, s);
+    }
+}
+
+double computeCorrelation(const float* a, const float* b, int n)
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    const double denom = std::sqrt(na * nb);
+    return (denom > 1e-12) ? (dot / denom) : 0.0;
+}
+
+void runTransientAnalyzerTests()
+{
+    // 1. Sub-millisecond transient onset accuracy (< 1.0 ms) at 48 kHz and 96 kHz
+    {
+        bool allSubMs = true;
+        double worstErrMs = 0.0;
+        for (double sr : { 48000.0, 96000.0 })
+        {
+            const int beatSamples = static_cast<int>(std::round(0.5 * sr)); // 120 BPM
+            juce::AudioBuffer<float> drums(2, beatSamples * 8);
+            drums.clear();
+
+            std::vector<int64_t> groundTruth;
+            for (int b = 0; b < 8; ++b)
+            {
+                const int pos = b * beatSamples;
+                groundTruth.push_back(pos);
+                if (b % 2 == 0)
+                    addKickHit(drums, pos, sr, 0.9f);
+                else
+                    addSnareHit(drums, pos, sr, 0.8f, 100u + static_cast<uint32_t>(b));
+            }
+
+            const auto summary = TransientAnalyzer::analyze(drums, sr, 50.0f);
+            if (summary.transients.size() < 7)
+                allSubMs = false;
+
+            for (int64_t gt : groundTruth)
+            {
+                double bestMs = 1e9;
+                for (const auto& t : summary.transients)
+                {
+                    const double errMs = std::abs(static_cast<double>(t.samplePosition - gt)) * 1000.0 / sr;
+                    bestMs = std::min(bestMs, errMs);
+                }
+                worstErrMs = std::max(worstErrMs, bestMs);
+                if (bestMs > 1.0)
+                    allSubMs = false;
+            }
+        }
+        check(allSubMs && worstErrMs <= 1.0,
+              "TransientAnalyzer: detects & refines drum attacks within <= 1.0 ms at 48 kHz & 96 kHz",
+              "worstErrMs=" + std::to_string(worstErrMs));
+    }
+
+    // 2. Sensitivity slider controls quiet ghost note detection monotonically
+    {
+        constexpr double kSr = 48000.0;
+        const int beatSamples = 24000;
+        juce::AudioBuffer<float> groove(2, beatSamples * 8);
+        groove.clear();
+        for (int b = 0; b < 8; ++b)
+        {
+            addKickHit(groove, b * beatSamples, kSr, 0.92f);
+            // Quiet ghost hi-hat in between
+            addHatHit(groove, b * beatSamples + beatSamples / 2, kSr, 0.08f, 777u + static_cast<uint32_t>(b));
+        }
+        const auto lowSens = TransientAnalyzer::analyze(groove, kSr, 15.0f);
+        const auto highSens = TransientAnalyzer::analyze(groove, kSr, 90.0f);
+        check(highSens.transients.size() > lowSens.transients.size() && lowSens.transients.size() >= 7,
+              "TransientAnalyzer: Sensitivity slider increases detected subtle ghost hits cleanly",
+              "low=" + std::to_string(lowSens.transients.size()) + " high=" + std::to_string(highSens.transients.size()));
+    }
+
+    // 3. Tempo estimation with confidence & x0.5 / x2 candidates on steady 128 BPM drum loop
+    {
+        constexpr double kSr = 48000.0;
+        constexpr double kTrueBpm = 128.0;
+        const double spb = (60.0 / kTrueBpm) * kSr;
+        const int totalSamples = static_cast<int>(std::ceil(16.0 * spb));
+        juce::AudioBuffer<float> loop(2, totalSamples);
+        loop.clear();
+        for (int b = 0; b < 16; ++b)
+        {
+            const int pos = static_cast<int>(std::llround(b * spb));
+            if (b % 2 == 0) addKickHit(loop, pos, kSr, 0.9f);
+            else addSnareHit(loop, pos, kSr, 0.8f, 200u + static_cast<uint32_t>(b));
+            addHatHit(loop, pos + static_cast<int>(std::llround(spb * 0.5)), kSr, 0.35f, 300u + static_cast<uint32_t>(b));
+        }
+
+        const auto sum = TransientAnalyzer::analyze(loop, kSr, 50.0f);
+        const double bpmErr = std::abs(sum.estimatedBpm - kTrueBpm);
+        check(bpmErr < 1.0 && sum.bpmConfidence >= 0.45
+                  && std::abs(sum.halfTimeBpm - sum.estimatedBpm * 0.5) < 0.01
+                  && std::abs(sum.doubleTimeBpm - sum.estimatedBpm * 2.0) < 0.01
+                  && !sum.variableTempoDetected,
+              "TransientAnalyzer: estimates steady 128 BPM accurately with confidence & x0.5/x2 candidates",
+              "est=" + std::to_string(sum.estimatedBpm) + " conf=" + std::to_string(sum.bpmConfidence));
+    }
+
+    // 4. Variable-tempo live drummer detection & Auto-Warp WarpMap tracking
+    {
+        constexpr double kSr = 48000.0;
+        // 24 beats drifting smoothly from 108 BPM -> 132 BPM -> 114 BPM
+        std::vector<int64_t> hitSamples;
+        double cursor = 0.0;
+        for (int b = 0; b < 24; ++b)
+        {
+            hitSamples.push_back(static_cast<int64_t>(std::llround(cursor)));
+            double bpm = 108.0;
+            if (b < 12)
+                bpm = 108.0 + (24.0 * static_cast<double>(b) / 11.0); // 108 -> 132
+            else
+                bpm = 132.0 - (18.0 * static_cast<double>(b - 12) / 11.0); // 132 -> 114
+            cursor += (60.0 / bpm) * kSr;
+        }
+        const int totalSamples = static_cast<int>(std::ceil(cursor)) + 4800;
+        juce::AudioBuffer<float> liveDrums(2, totalSamples);
+        liveDrums.clear();
+        for (size_t i = 0; i < hitSamples.size(); ++i)
+        {
+            if (i % 2 == 0) addKickHit(liveDrums, static_cast<int>(hitSamples[i]), kSr, 0.9f);
+            else addSnareHit(liveDrums, static_cast<int>(hitSamples[i]), kSr, 0.85f, 500u + static_cast<uint32_t>(i));
+        }
+
+        const auto sum = TransientAnalyzer::analyze(liveDrums, kSr, 50.0f);
+        const auto autoMap = TransientAnalyzer::buildAutoWarpMap(sum, totalSamples, kSr);
+        check(sum.variableTempoDetected && autoMap.isValid() && autoMap.size() >= 10,
+              "TransientAnalyzer: detects variable-tempo live drummer & builds multi-marker Auto-Warp map",
+              "var=" + std::to_string(sum.variableTempoDetected ? 1 : 0) + " markers=" + std::to_string(autoMap.size()));
+    }
+
+    // 5. Multi-channel drum group analysis (phase-locked shared transients across Kick, Snare, Hats)
+    {
+        constexpr double kSr = 48000.0;
+        const int beatSamples = 24000;
+        const int total = beatSamples * 8;
+        juce::AudioBuffer<float> kickTrack(2, total), snareTrack(2, total), hatTrack(2, total);
+        kickTrack.clear(); snareTrack.clear(); hatTrack.clear();
+
+        for (int b = 0; b < 8; ++b)
+        {
+            if (b % 2 == 0) addKickHit(kickTrack, b * beatSamples, kSr, 0.9f);
+            else addSnareHit(snareTrack, b * beatSamples, kSr, 0.85f, 800u + static_cast<uint32_t>(b));
+            addHatHit(hatTrack, b * beatSamples + beatSamples / 2, kSr, 0.5f, 900u + static_cast<uint32_t>(b));
+        }
+
+        const auto groupSum = TransientAnalyzer::analyzeDrumGroup({ &kickTrack, &snareTrack, &hatTrack }, kSr);
+        check(groupSum.transients.size() >= 14
+                  && groupSum.materialKind == AudioMaterialKind::Percussive
+                  && groupSum.suggestedMode == WarpMode::Beats,
+              "TransientAnalyzer: multi-channel drum group merges all kit mics into one phase-locked marker set",
+              "detected=" + std::to_string(groupSum.transients.size()));
+    }
+
+    // 6. Auto mode material classification (Percussive, MonophonicTonal, AmbientTexture, PolyphonicMix)
+    {
+        constexpr double kSr = 48000.0;
+        const int len = static_cast<int>(kSr * 3.0);
+
+        // 6a. Percussive (drums) -> Beats
+        juce::AudioBuffer<float> drums(2, len);
+        drums.clear();
+        for (int i = 0; i < 12; ++i)
+        {
+            const int pos = i * 12000;
+            if (i % 2 == 0) addKickHit(drums, pos, kSr, 0.9f);
+            else addSnareHit(drums, pos, kSr, 0.85f, 600u + static_cast<uint32_t>(i));
+        }
+        const auto drumSum = TransientAnalyzer::analyze(drums, kSr, 50.0f);
+
+        // 6b. Monophonic tonal (solo vocal/bass with vibrato & harmonics) -> Tones
+        juce::AudioBuffer<float> vocal(2, len);
+        double ph = 0.0;
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = static_cast<double>(i) / kSr;
+            const double f0 = 220.0 * (1.0 + 0.008 * std::sin(kTwoPi * 5.2 * t));
+            ph += kTwoPi * f0 / kSr;
+            const float s = 0.5f * static_cast<float>(std::sin(ph) + 0.45 * std::sin(2.0 * ph) + 0.2 * std::sin(3.0 * ph));
+            vocal.setSample(0, i, s);
+            vocal.setSample(1, i, s);
+        }
+        const auto vocalSum = TransientAnalyzer::analyze(vocal, kSr, 50.0f);
+
+        // 6c. Ambient texture (smooth filtered noise/drone pad) -> Texture
+        juce::AudioBuffer<float> pad(2, len);
+        uint32_t rng = 987654321u;
+        float lp = 0.0f;
+        for (int i = 0; i < len; ++i)
+        {
+            rng = rng * 1664525u + 1013904223u;
+            const float n = (static_cast<float>(rng >> 8) / static_cast<float>(1 << 24)) * 2.0f - 1.0f;
+            lp = lp * 0.65f + n * 0.35f;
+            pad.setSample(0, i, lp * 0.4f);
+            pad.setSample(1, i, lp * 0.4f);
+        }
+        const auto padSum = TransientAnalyzer::analyze(pad, kSr, 50.0f);
+
+        // 6d. Polyphonic mix (dense 4-voice major-7th chord + soft rhythm) -> Complex
+        juce::AudioBuffer<float> mix(2, len);
+        const double chordFreqs[5] = { 130.81, 164.81, 196.00, 246.94, 329.63 };
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = static_cast<double>(i) / kSr;
+            double v = 0.0;
+            for (int k = 0; k < 5; ++k)
+                v += 0.14 * std::sin(kTwoPi * chordFreqs[k] * t) + 0.05 * std::sin(kTwoPi * chordFreqs[k] * 2.0 * t);
+            const float mod = 0.7f + 0.3f * static_cast<float>(std::sin(kTwoPi * 2.0 * t));
+            mix.setSample(0, i, static_cast<float>(v) * mod);
+            mix.setSample(1, i, static_cast<float>(v) * mod);
+        }
+        addKickHit(mix, 0, kSr, 0.35f);
+        addKickHit(mix, 48000, kSr, 0.35f);
+        addKickHit(mix, 96000, kSr, 0.35f);
+        const auto mixSum = TransientAnalyzer::analyze(mix, kSr, 50.0f);
+
+        check(drumSum.suggestedMode == WarpMode::Beats
+                  && vocalSum.suggestedMode == WarpMode::Tones
+                  && padSum.suggestedMode == WarpMode::Texture
+                  && mixSum.suggestedMode == WarpMode::Complex,
+              "TransientAnalyzer: Auto mode classifies drums->Beats, vocal->Tones, ambient->Texture, mix->Complex",
+              "modes=" + std::to_string(static_cast<int>(drumSum.suggestedMode))
+                  + "," + std::to_string(static_cast<int>(vocalSum.suggestedMode))
+                  + "," + std::to_string(static_cast<int>(padSum.suggestedMode))
+                  + "," + std::to_string(static_cast<int>(mixSum.suggestedMode)));
+    }
+}
+
+void runBeatsEngineTests()
+{
+    // 1. Exact bit-identical bypass at 1.0x (pitch=0, Envelope=100) across 44.1-192 kHz mono & stereo
+    {
+        bool allExact = true;
+        float worstDiff = 0.0f;
+        for (double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        {
+            for (int ch : { 1, 2 })
+            {
+                auto in = makeSineBuffer(ch, 4096, sr, 440.0);
+                BeatsEngine eng;
+                const auto res = renderOfflineStretch(eng, in, sr, 1.0);
+                if (!res.bypassed || res.actualSamples != in.getNumSamples())
+                    allExact = false;
+                for (int c = 0; c < ch; ++c)
+                    for (int i = 0; i < in.getNumSamples(); ++i)
+                    {
+                        const float d = std::abs(res.buffer.getSample(c, i) - in.getSample(c, i));
+                        worstDiff = std::max(worstDiff, d);
+                        if (d != 0.0f) allExact = false;
+                    }
+            }
+        }
+        check(allExact && worstDiff == 0.0f,
+              "BeatsEngine: unity ratio (1.0x, Env=100) is bit-identical bypass across 44.1-192 kHz",
+              "worstDiff=" + std::to_string(worstDiff));
+    }
+
+    // 2. Exact offline duration within <= 1 sample across [0.25x .. 4.0x]
+    {
+        constexpr double kSr = 48000.0;
+        juce::AudioBuffer<float> drums(2, 48000);
+        drums.clear();
+        for (int b = 0; b < 4; ++b)
+            addKickHit(drums, b * 12000, kSr, 0.9f);
+        const auto markers = TransientAnalyzer::extractTransientSamples(TransientAnalyzer::analyze(drums, kSr, 50.0f));
+
+        bool lenOk = true;
+        int64_t worstErr = 0;
+        for (double r : { 0.25, 0.5, 0.8, 1.0, 1.25, 2.0, 4.0 })
+        {
+            BeatsEngine eng;
+            eng.setTransientMarkers(markers);
+            eng.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::BackAndForth, 100.0f);
+            const auto res = renderOfflineStretch(eng, drums, kSr, r);
+            const int64_t err = std::abs(res.actualSamples - res.expectedSamples);
+            worstErr = std::max(worstErr, err);
+            if (err > 1 || !bufferAllFinite(res.buffer))
+                lenOk = false;
+        }
+        check(lenOk && worstErr <= 1,
+              "BeatsEngine: offline duration matches target ratio within <= 1 sample (0.25x to 4.0x)",
+              "worstErr=" + std::to_string(worstErr));
+    }
+
+    // 3. Attack preservation (1:1 untouched) AND < 1 ms alignment after 1.5x & 2.0x stretch
+    {
+        constexpr double kSr = 48000.0;
+        const int sliceSamples = 16000; // 333.3 ms
+        juce::AudioBuffer<float> drums(2, sliceSamples * 4);
+        drums.clear();
+        std::vector<int64_t> trueOnsets { 0, sliceSamples, sliceSamples * 2, sliceSamples * 3 };
+        for (size_t i = 0; i < trueOnsets.size(); ++i)
+        {
+            if (i % 2 == 0) addKickHit(drums, static_cast<int>(trueOnsets[i]), kSr, 0.9f);
+            else addSnareHit(drums, static_cast<int>(trueOnsets[i]), kSr, 0.85f, 111u + static_cast<uint32_t>(i));
+        }
+
+        double minAttackCorr = 1.0;
+        double worstGridErrMs = 0.0;
+        const int attackWindow = static_cast<int>(kSr * 0.008); // first 8 ms of each attack
+
+        for (double ratio : { 1.5, 2.0 })
+        {
+            BeatsEngine eng;
+            eng.setTransientMarkers(trueOnsets);
+            eng.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::BackAndForth, 100.0f);
+            const auto res = renderOfflineStretch(eng, drums, kSr, ratio);
+
+            // Check each slice attack (skip index 0 edge, verify slices 1, 2, 3)
+            for (size_t idx = 1; idx < trueOnsets.size(); ++idx)
+            {
+                const int expectedOut = static_cast<int>(std::llround(static_cast<double>(trueOnsets[idx]) * ratio));
+                // Find best correlation offset within +-1 ms around expectedOut
+                const int maxShift = static_cast<int>(kSr * 0.001);
+                double bestCorr = -1.0;
+                int bestOffset = 0;
+                for (int sh = -maxShift; sh <= maxShift; ++sh)
+                {
+                    const int pos = expectedOut + sh;
+                    if (pos >= 0 && pos + attackWindow <= res.buffer.getNumSamples())
+                    {
+                        const double c = computeCorrelation(drums.getReadPointer(0) + trueOnsets[idx],
+                                                            res.buffer.getReadPointer(0) + pos,
+                                                            attackWindow);
+                        if (c > bestCorr)
+                        {
+                            bestCorr = c;
+                            bestOffset = sh;
+                        }
+                    }
+                }
+                minAttackCorr = std::min(minAttackCorr, bestCorr);
+                worstGridErrMs = std::max(worstGridErrMs, std::abs(static_cast<double>(bestOffset)) * 1000.0 / kSr);
+            }
+        }
+        check(minAttackCorr > 0.98 && worstGridErrMs <= 1.0,
+              "BeatsEngine: preserves transient attack 1:1 (corr > 0.98) within <= 1 ms of grid at 1.5x & 2.0x",
+              "minCorr=" + std::to_string(minAttackCorr) + " worstErrMs=" + std::to_string(worstGridErrMs));
+    }
+
+    // 4. All 3 Loop modes (Off, Forward, BackAndForth), all 5 Preserve modes, and Envelope 0-100
+    {
+        constexpr double kSr = 48000.0;
+        const int sliceSamples = 12000; // 250 ms
+        juce::AudioBuffer<float> sustained(2, sliceSamples * 4);
+        sustained.clear();
+        for (int b = 0; b < 4; ++b)
+        {
+            const int base = b * sliceSamples;
+            addKickHit(sustained, base, kSr, 0.7f);
+            // Add steady resonant tail throughout the slice so loop modes have measurable tail energy
+            for (int i = 0; i < sliceSamples; ++i)
+            {
+                const float tail = 0.25f * static_cast<float>(std::sin(kTwoPi * 180.0 * static_cast<double>(i) / kSr));
+                sustained.addSample(0, base + i, tail);
+                sustained.addSample(1, base + i, tail);
+            }
+        }
+        const std::vector<int64_t> onsets { 0, sliceSamples, sliceSamples * 2, sliceSamples * 3 };
+
+        BeatsEngine engOff, engFwd, engBaf, engEnvLow;
+        engOff.setTransientMarkers(onsets);
+        engFwd.setTransientMarkers(onsets);
+        engBaf.setTransientMarkers(onsets);
+        engEnvLow.setTransientMarkers(onsets);
+
+        engOff.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::Off, 100.0f);
+        engFwd.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::Forward, 100.0f);
+        engBaf.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::BackAndForth, 100.0f);
+        engEnvLow.setBeatsParameters(BeatsPreserve::Transients, BeatsLoopMode::BackAndForth, 15.0f);
+
+        const auto resOff = renderOfflineStretch(engOff, sustained, kSr, 2.0);
+        const auto resFwd = renderOfflineStretch(engFwd, sustained, kSr, 2.0);
+        const auto resBaf = renderOfflineStretch(engBaf, sustained, kSr, 2.0);
+        const auto resEnv = renderOfflineStretch(engEnvLow, sustained, kSr, 2.0);
+
+        // Measure energy in the stretched second half of slice 0: [15000 .. 22000]
+        auto rmsRange = [](const juce::AudioBuffer<float>& b, int s0, int s1) {
+            double sum = 0.0;
+            for (int i = s0; i < s1; ++i)
+                sum += static_cast<double>(b.getSample(0, i)) * static_cast<double>(b.getSample(0, i));
+            return std::sqrt(sum / static_cast<double>(std::max(1, s1 - s0)));
+        };
+        const double offTailRms = rmsRange(resOff.buffer, 15000, 22000);
+        const double fwdTailRms = rmsRange(resFwd.buffer, 15000, 22000);
+        const double bafTailRms = rmsRange(resBaf.buffer, 15000, 22000);
+        const double envTailRms = rmsRange(resEnv.buffer, 15000, 22000);
+
+        check(offTailRms < 1e-4 && fwdTailRms > 0.08 && bafTailRms > 0.08 && envTailRms < bafTailRms * 0.25,
+              "BeatsEngine: Loop Off silences stretched tail, Forward/BackAndForth sustain tail, Envelope=15 tightens tail",
+              "off=" + std::to_string(offTailRms) + " fwd=" + std::to_string(fwdTailRms)
+                  + " baf=" + std::to_string(bafTailRms) + " env15=" + std::to_string(envTailRms));
+
+        // Verify all 5 Preserve modes + click-free crossfade smoothness + mono L==R identity
+        bool allPreserveOk = true;
+        float maxLRDiff = 0.0f;
+        for (BeatsPreserve pm : { BeatsPreserve::Transients, BeatsPreserve::Quarter, BeatsPreserve::Eighth,
+                                  BeatsPreserve::Sixteenth, BeatsPreserve::ThirtySecond })
+        {
+            BeatsEngine eng;
+            eng.setSourceTempoBpm(120.0);
+            eng.setBeatsParameters(pm, BeatsLoopMode::BackAndForth, 100.0f);
+            const auto res = renderOfflineStretch(eng, sustained, kSr, 1.4);
+            if (!bufferAllFinite(res.buffer) || std::abs(res.actualSamples - res.expectedSamples) > 1)
+                allPreserveOk = false;
+            for (int i = 0; i < res.buffer.getNumSamples(); ++i)
+                maxLRDiff = std::max(maxLRDiff, std::abs(res.buffer.getSample(0, i) - res.buffer.getSample(1, i)));
+        }
+        check(allPreserveOk && maxLRDiff == 0.0f,
+              "BeatsEngine: all 5 Preserve modes (Transients, 1/4..1/32) are valid, exact-length & mono L==R identical");
+
+        // Click-free crossfade check on continuous smooth 110 Hz sine sliced at 1/8 grid
+        auto smoothTone = makeSineBuffer(2, 24000, kSr, 110.0, 0.5f);
+        BeatsEngine clickEng;
+        clickEng.setSourceTempoBpm(120.0);
+        clickEng.setBeatsParameters(BeatsPreserve::Eighth, BeatsLoopMode::BackAndForth, 100.0f);
+        const auto clickRes = renderOfflineStretch(clickEng, smoothTone, kSr, 1.5);
+        float maxJump = 0.0f;
+        const float* p = clickRes.buffer.getReadPointer(0);
+        for (int i = 1; i < clickRes.buffer.getNumSamples(); ++i)
+            maxJump = std::max(maxJump, std::abs(p[i] - p[i - 1]));
+        check(maxJump < 0.08f,
+              "BeatsEngine: equal-power crossfades eliminate hard splice clicks across slices & tail loops",
+              "maxSampleDelta=" + std::to_string(maxJump));
+    }
+
+    // 5. Pitch shift, silence, short clip & factory integration
+    {
+        constexpr double kSr = 48000.0;
+        auto factoryEng = createStretchEngine(WarpMode::Beats);
+        check(factoryEng != nullptr && factoryEng->getMode() == WarpMode::Beats,
+              "IStretchEngine factory: creates BeatsEngine for WarpMode::Beats");
+
+        juce::AudioBuffer<float> silence(2, 4096);
+        silence.clear();
+        const auto silRes = renderOfflineStretch(*factoryEng, silence, kSr, 1.5);
+        float maxSil = 0.0f;
+        for (int i = 0; i < silRes.buffer.getNumSamples(); ++i)
+            maxSil = std::max(maxSil, std::abs(silRes.buffer.getSample(0, i)));
+
+        auto tiny = makeSineBuffer(2, 16, kSr, 440.0);
+        const auto tinyRes = renderOfflineStretch(*factoryEng, tiny, kSr, 2.0, 3.0); // +3 semitones
+
+        check(maxSil == 0.0f && bufferAllFinite(tinyRes.buffer)
+                  && std::abs(tinyRes.actualSamples - tinyRes.expectedSamples) <= 1,
+              "BeatsEngine: handles silence, 16-sample tiny clip & +3 st transposition cleanly");
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -626,11 +1135,13 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Phase 2 Unit Tests (TempoMap, WarpMap, IStretchEngine, RePitch) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2 & 3) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
-    std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP PHASE 2 TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
+    runTransientAnalyzerTests();
+    runBeatsEngineTests();
+    std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }
 } // namespace sluga
