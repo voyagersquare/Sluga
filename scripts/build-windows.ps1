@@ -17,7 +17,7 @@ Push-Location $RepoRoot
 try {
     Write-Host "=== Sluga DAW — Windows 11 Native Build ===" -ForegroundColor Cyan
 
-    $cmakeArgs = @("-S", ".", "-B", $BuildDir, "-G", "Visual Studio 17 2022", "-A", "x64")
+    $cmakeArgs = @("-S", ".", "-B", $BuildDir, "-A", "x64")
     if ($JuceDir -ne "") {
         $cmakeArgs += "-DSLUGA_JUCE_DIR=$JuceDir"
     }
