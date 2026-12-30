@@ -21,9 +21,7 @@ void applyWindows11DarkTitleBar(juce::Component* window)
         if (hwnd != nullptr)
         {
             BOOL dark = TRUE;
-            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 2004+ & Windows 11)
             DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-            // Subtle dark mica-friendly titlebar tint on Windows 11 (DWMWA_CAPTION_COLOR = 35)
             COLORREF captionColor = RGB(22, 26, 34);
             DwmSetWindowAttribute(hwnd, 35, &captionColor, sizeof(captionColor));
         }
@@ -43,6 +41,31 @@ bool saveComponentPng(juce::Component& comp, const juce::File& outFile)
     return false;
 }
 
+juce::File extractSlugaFileFromCommandLine(const juce::String& commandLine)
+{
+    auto trimmed = commandLine.trim();
+    if (trimmed.isEmpty() || trimmed.contains("--render-preview"))
+        return {};
+    if (trimmed.startsWithChar('"') && trimmed.endsWithChar('"') && trimmed.length() >= 2)
+        trimmed = trimmed.substring(1, trimmed.length() - 1);
+
+    const juce::File candidate(trimmed);
+    if (candidate.existsAsFile() && candidate.hasFileExtension(".sluga"))
+        return candidate;
+
+    // Fallback: parse space-delimited tokens if extra flags were passed
+    juce::StringArray tokens;
+    tokens.addTokens(commandLine, true);
+    for (auto t : tokens)
+    {
+        t = t.unquoted().trim();
+        const juce::File f(t);
+        if (f.existsAsFile() && f.hasFileExtension(".sluga"))
+            return f;
+    }
+    return {};
+}
+
 } // namespace
 
 class SlugaApplication : public juce::JUCEApplication
@@ -50,7 +73,7 @@ class SlugaApplication : public juce::JUCEApplication
 public:
     const juce::String getApplicationName() override    { return "Sluga DAW"; }
     const juce::String getApplicationVersion() override { return SLUGA_VERSION_STRING; }
-    bool moreThanOneInstanceAllowed() override          { return true; }
+    bool moreThanOneInstanceAllowed() override          { return false; }
 
     void initialise(const juce::String& commandLine) override
     {
@@ -67,7 +90,6 @@ public:
             auto content = std::make_unique<sluga::MainComponent>(false);
             content->setBounds(0, 0, 1440, 860);
 
-            // Simulate a few blocks of playback so meters & FFT spectrum show live studio energy!
             auto& engine = content->getAudioEngine();
             engine.play();
             juce::AudioBuffer<float> scratch(2, 512);
@@ -75,35 +97,30 @@ public:
             for (int i = 0; i < 42; ++i)
                 engine.renderBlock(nullptr, 0, ptrs, 2, 512, false);
 
-            // 1. Arrangement + Device Chain (showing Twin & Tweed Amp + Pro EQ FFT!)
             content->selectTrack(2);
             content->setMainViewMode(sluga::MainViewMode::Arrangement);
             content->setBottomTab(sluga::BottomTab::DeviceChain);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_arrangement_devices.png"));
 
-            // 2. Split Hybrid View + Scale-Locked Piano Roll
             content->selectTrack(3);
             content->setMainViewMode(sluga::MainViewMode::Split);
             content->setBottomTab(sluga::BottomTab::PianoRoll);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_split_pianoroll.png"));
 
-            // 3. Session Clip Launcher + Fender Console Mixer
             content->selectTrack(0);
             content->setMainViewMode(sluga::MainViewMode::Session);
             content->setBottomTab(sluga::BottomTab::ConsoleMixer);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_session_mixer.png"));
 
-            // 4. Arrangement + Step Sequencer
             content->selectTrack(0);
             content->setMainViewMode(sluga::MainViewMode::Arrangement);
             content->setBottomTab(sluga::BottomTab::StepSequencer);
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_drums_sequencer.png"));
 
-            // 5. Scrolled Arrangement regression check (scrollBeats = 7.5)
             content->selectTrack(2);
             content->setMainViewMode(sluga::MainViewMode::Arrangement);
             content->setBottomTab(sluga::BottomTab::DeviceChain);
@@ -112,31 +129,72 @@ public:
             saveComponentPng(*content, outDir.getChildFile("preview_scrolled_arrangement.png"));
 
             engine.stop();
+            content->markCleanShutdown();
             quit();
             return;
         }
 
-        mainWindow = std::make_unique<MainWindow>("Sluga DAW " + getApplicationVersion() + " - Ableton Live x Studio Pro Hybrid");
+        mainWindow = std::make_unique<MainWindow>();
+
+        // Support opening a .sluga project by double-clicking it in Windows Explorer
+        const juce::File startupFile = extractSlugaFileFromCommandLine(commandLine);
+        if (startupFile.existsAsFile())
+        {
+            juce::MessageManager::callAsync([this, startupFile]() {
+                if (mainWindow && mainWindow->getMainComponent())
+                    mainWindow->getMainComponent()->openProjectFromExternalPath(startupFile);
+            });
+        }
+        else
+        {
+            // Offer crash recovery if previous session terminated uncleanly
+            juce::MessageManager::callAsync([this]() {
+                if (mainWindow && mainWindow->getMainComponent())
+                    mainWindow->getMainComponent()->checkCrashRecoveryOnStartup();
+            });
+        }
+    }
+
+    void anotherInstanceStarted(const juce::String& commandLine) override
+    {
+        if (mainWindow)
+        {
+            mainWindow->toFront(true);
+            const juce::File f = extractSlugaFileFromCommandLine(commandLine);
+            if (f.existsAsFile() && mainWindow->getMainComponent())
+                mainWindow->getMainComponent()->openProjectFromExternalPath(f);
+        }
     }
 
     void shutdown() override
     {
+        if (mainWindow && mainWindow->getMainComponent())
+            mainWindow->getMainComponent()->markCleanShutdown();
         mainWindow.reset();
     }
 
     void systemRequestedQuit() override
     {
-        quit();
+        if (mainWindow && mainWindow->getMainComponent())
+            mainWindow->getMainComponent()->requestApplicationClose();
+        else
+            quit();
     }
 
     class MainWindow : public juce::DocumentWindow
     {
     public:
-        explicit MainWindow(const juce::String& name)
-            : DocumentWindow(name, sluga::theme::bgDarkest, DocumentWindow::allButtons)
+        MainWindow()
+            : DocumentWindow("Sluga DAW " + juce::String(SLUGA_VERSION_STRING),
+                             sluga::theme::bgDarkest,
+                             DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar(true);
-            setContentOwned(new sluga::MainComponent(true), true);
+            mainComp = new sluga::MainComponent(true);
+            mainComp->onWindowTitleChanged = [this](const juce::String& title) { setName(title); };
+            mainComp->onQuitApproved = []() { JUCEApplication::getInstance()->quit(); };
+            setContentOwned(mainComp, true);
+            setName(mainComp->getWindowTitle());
             setResizable(true, true);
             setResizeLimits(1080, 680, 4096, 2160);
             centreWithSize(1440, 860);
@@ -144,10 +202,18 @@ public:
             applyWindows11DarkTitleBar(this);
         }
 
+        sluga::MainComponent* getMainComponent() { return mainComp; }
+
         void closeButtonPressed() override
         {
-            JUCEApplication::getInstance()->systemRequestedQuit();
+            if (mainComp)
+                mainComp->requestApplicationClose();
+            else
+                JUCEApplication::getInstance()->quit();
         }
+
+    private:
+        sluga::MainComponent* mainComp = nullptr;
     };
 
 private:

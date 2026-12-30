@@ -1,5 +1,4 @@
 #include "ui/MainComponent.h"
-#include "model/ProjectSerializer.h"
 
 #include <map>
 
@@ -7,7 +6,12 @@ namespace sluga
 {
 
 MainComponent::MainComponent(bool startAudioHardware)
-    : transportBar(audioEngine),
+    : fileController(
+          audioEngine,
+          [this](const juce::String& status) { setInfoText(status); },
+          [this]() { forceUiRefresh(); },
+          [this]() { if (onQuitApproved) onQuitApproved(); }),
+      transportBar(audioEngine),
       inspectorPanel(audioEngine),
       browserPanel(audioEngine),
       arrangementView(audioEngine),
@@ -49,8 +53,8 @@ MainComponent::MainComponent(bool startAudioHardware)
     initTabBtn(tabStepsBtn,   BottomTab::StepSequencer, theme::accentAmber);
     initTabBtn(tabMixerBtn,   BottomTab::ConsoleMixer, theme::accentGreen);
 
-    // Wire callbacks
-    transportBar.onFileMenu = [this] { showFileMenu(); };
+    // Wire callbacks to FileMenuController & panels
+    transportBar.onFileMenu = [this] { fileController.showFileMenu(transportBar.getFileButton()); };
     transportBar.onEditMenu = [this] { showEditMenu(); };
     transportBar.onStudioMenu = [this] { showStudioMenu(); };
     transportBar.onViewModeChanged = [this](MainViewMode m) { setMainViewMode(m); };
@@ -96,12 +100,13 @@ MainComponent::MainComponent(bool startAudioHardware)
 
     consoleMixerView.onTrackSelected = [this](int idx) { selectTrack(idx); };
     consoleMixerView.onProjectChanged = [this] { forceUiRefresh(); };
-    consoleMixerView.onExportWavRequested = [this] { exportWavDialog(); };
+    consoleMixerView.onExportWavRequested = [this] { fileController.actionExportAudio(ExportScope::FullSong); };
 
     setMainViewMode(MainViewMode::Arrangement);
     setBottomTab(BottomTab::DeviceChain);
     transportBar.setPanelToggles(showInspector, showBrowser, showBottomDock);
     selectTrack(2); // Default focus on Twin Guitar track so users immediately see PolySynth + Fender Amp + EQ!
+    audioEngine.markProjectClean();
     forceUiRefresh();
 
     startTimerHz(30);
@@ -119,6 +124,43 @@ void MainComponent::setInfoText(const juce::String& text)
 {
     infoViewText = text;
     repaint(statusBarRect);
+}
+
+juce::String MainComponent::getWindowTitle() const
+{
+    return fileController.buildWindowTitle();
+}
+
+void MainComponent::updateWindowTitleIfNeeded()
+{
+    const auto title = fileController.buildWindowTitle();
+    if (title != lastWindowTitle)
+    {
+        lastWindowTitle = title;
+        if (onWindowTitleChanged)
+            onWindowTitleChanged(title);
+    }
+}
+
+void MainComponent::requestApplicationClose()
+{
+    fileController.actionExit();
+}
+
+void MainComponent::openProjectFromExternalPath(const juce::File& slugaFile)
+{
+    if (slugaFile.existsAsFile())
+        fileController.actionOpenSpecificProject(slugaFile);
+}
+
+void MainComponent::checkCrashRecoveryOnStartup()
+{
+    fileController.checkAndOfferCrashRecovery();
+}
+
+void MainComponent::markCleanShutdown()
+{
+    fileController.markCleanShutdown();
 }
 
 void MainComponent::setMainViewMode(MainViewMode mode)
@@ -176,6 +218,7 @@ void MainComponent::forceUiRefresh()
     pianoRollView.syncFromEngine(proj, tel);
     stepSequencerView.syncFromEngine(proj, tel, selectedTrackIndex);
     consoleMixerView.syncFromEngine(proj, tel, selectedTrackIndex);
+    updateWindowTitleIfNeeded();
     repaint(statusBarRect);
 }
 
@@ -238,7 +281,7 @@ void MainComponent::resized()
     {
         sessionView.setBounds(area);
     }
-    else // Split Hybrid Mode (Session Launcher + Arrangement Timeline side-by-side!)
+    else
     {
         auto leftHalf = area.removeFromLeft(static_cast<int>(area.getWidth() * 0.42f));
         sessionView.setBounds(leftHalf);
@@ -269,15 +312,16 @@ void MainComponent::paint(juce::Graphics& g)
 
     auto sr = statusBarRect.reduced(10, 0);
     const auto tel = audioEngine.getTelemetry();
+    const auto proj = audioEngine.getProjectCopy();
     const juce::String rightStats =
         "Keys: A-K [Oct C" + juce::String(keyboardOctave) + "]  |  "
-        + juce::String(static_cast<int>(tel.sampleRate)) + " Hz  |  "
+        + juce::String(static_cast<int>(tel.sampleRate)) + " Hz / " + juce::String(proj.bitDepth) + "-bit  |  "
         + juce::String(tel.bufferSize) + " smp  |  "
         + tel.activeDeviceName;
 
     g.setColour(theme::textMuted);
     g.setFont(juce::Font(juce::FontOptions(10.5f)));
-    g.drawText(rightStats, sr.removeFromRight(460), juce::Justification::centredRight, true);
+    g.drawText(rightStats, sr.removeFromRight(510), juce::Justification::centredRight, true);
 
     g.setColour(theme::accentAmber);
     g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
@@ -289,60 +333,42 @@ void MainComponent::paint(juce::Graphics& g)
 }
 
 // =============================================================================
-// Menus & Dialogs
+// Global Drag-and-Drop (.sluga, .mid, Audio)
 // =============================================================================
-void MainComponent::showFileMenu()
+bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files)
 {
-    juce::PopupMenu m;
-    m.addItem(1, "New Empty Project");
-    m.addItem(2, "Load Studio Demo Session");
-    m.addSeparator();
-    m.addItem(3, "Open Project (.sluga)...");
-    m.addItem(4, "Save Project  (Ctrl+S)");
-    m.addItem(5, "Save Project As...");
-    m.addSeparator();
-    m.addItem(6, "Import Audio File (WAV/FLAC/OGG/MP3)...");
-    m.addItem(7, "Export Master Mixdown (.wav 24-bit)...");
-
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ 110, 50, 1, 1 }), [this](int c) {
-        switch (c)
-        {
-            case 1:
-                audioEngine.stop();
-                audioEngine.setProject(Project::createEmptyProject());
-                currentProjectFile = juce::File();
-                setInfoText("Created new empty Sluga project");
-                forceUiRefresh();
-                break;
-            case 2:
-                audioEngine.stop();
-                audioEngine.setProject(Project::createDefaultDemoProject());
-                currentProjectFile = juce::File();
-                setInfoText("Loaded Sluga Studio Demo Session (C Minor)");
-                forceUiRefresh();
-                break;
-            case 3: openProjectDialog(); break;
-            case 4: saveProjectDialog(false); break;
-            case 5: saveProjectDialog(true); break;
-            case 6: importAudioDialog(); break;
-            case 7: exportWavDialog(); break;
-            default: break;
-        }
-    });
+    for (const auto& f : files)
+    {
+        const auto ext = juce::File(f).getFileExtension().toLowerCase();
+        if (ext == ".sluga" || ext == ".mid" || ext == ".midi"
+            || ext == ".wav" || ext == ".aiff" || ext == ".aif"
+            || ext == ".flac" || ext == ".ogg" || ext == ".mp3")
+            return true;
+    }
+    return false;
 }
 
+void MainComponent::filesDropped(const juce::StringArray& files, int /*x*/, int /*y*/)
+{
+    fileController.handleDroppedFiles(files);
+}
+
+// =============================================================================
+// Edit & Studio Menus
+// =============================================================================
 void MainComponent::showEditMenu()
 {
+    const bool hasOpen = fileController.getProjectManager().hasOpenProject();
     juce::PopupMenu m;
-    m.addItem(1, "Undo  (Ctrl+Z)", audioEngine.canUndo());
-    m.addItem(2, "Redo  (Ctrl+Y)", audioEngine.canRedo());
+    m.addItem(1, "Undo\tCtrl+Z", hasOpen && audioEngine.canUndo());
+    m.addItem(2, "Redo\tCtrl+Y", hasOpen && audioEngine.canRedo());
     m.addSeparator();
-    m.addItem(3, "Add Synth / MIDI Track");
-    m.addItem(4, "Add Drum Track (Impact Rack)");
-    m.addItem(5, "Add Guitar Track (Twin & Tweed Amp)");
-    m.addItem(6, "Add Audio Track");
+    m.addItem(3, "Add Synth / MIDI Track", hasOpen);
+    m.addItem(4, "Add Drum Track (Impact Rack)", hasOpen);
+    m.addItem(5, "Add Guitar Track (Twin & Tweed Amp)", hasOpen);
+    m.addItem(6, "Add Audio Track", hasOpen);
     m.addSeparator();
-    m.addItem(7, "Delete Selected Track");
+    m.addItem(7, "Delete Selected Track", hasOpen && audioEngine.getProjectCopy().tracks.size() > 1);
 
     m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ 158, 50, 1, 1 }), [this](int c) {
         switch (c)
@@ -386,8 +412,9 @@ void MainComponent::showStudioMenu()
     m.addItem(1, "Audio & MIDI Device Settings (WASAPI / ASIO / ALSA)...");
     m.addItem(2, "Scan VST3 Plugin Folders");
     m.addSeparator();
-    m.addItem(3, "Toggle Arrangement / Session / Split  (Tab)");
-    m.addItem(4, "Open Console Mixer  (F4)");
+    m.addItem(3, "Load Studio Demo Session");
+    m.addItem(4, "Toggle Arrangement / Session / Split\tTab");
+    m.addItem(5, "Open Console Mixer\tF4");
 
     m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea({ 206, 50, 1, 1 }), [this](int c) {
         switch (c)
@@ -399,9 +426,14 @@ void MainComponent::showStudioMenu()
                 setInfoText("Scanned VST3 directories: " + juce::String(audioEngine.getPluginHost().getAvailablePlugins().size()) + " plugin(s)");
                 break;
             case 3:
-                setMainViewMode(static_cast<MainViewMode>((static_cast<int>(mainViewMode) + 1) % 3));
+                fileController.getProjectManager().initializeWithDemoSession();
+                setInfoText("Loaded Sluga Studio Demo Session (C Minor)");
+                forceUiRefresh();
                 break;
             case 4:
+                setMainViewMode(static_cast<MainViewMode>((static_cast<int>(mainViewMode) + 1) % 3));
+                break;
+            case 5:
                 setBottomTab(BottomTab::ConsoleMixer);
                 break;
             default: break;
@@ -425,123 +457,19 @@ void MainComponent::openAudioSettingsDialog()
     opts.launchAsync();
 }
 
-void MainComponent::saveProjectDialog(bool forceSaveAs)
-{
-    if (!forceSaveAs && currentProjectFile != juce::File())
-    {
-        juce::String err;
-        if (ProjectSerializer::saveToFile(audioEngine.getProjectCopy(), currentProjectFile, &err))
-            setInfoText("Saved project: " + currentProjectFile.getFileName());
-        else
-            setInfoText("Save failed: " + err);
-        return;
-    }
-
-    activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Save Sluga Project",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("MySong.sluga"),
-        "*.sluga");
-
-    activeFileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
-            const auto f = fc.getResult();
-            if (f == juce::File()) return;
-            const auto target = f.hasFileExtension(".sluga") ? f : f.withFileExtension(".sluga");
-            juce::String err;
-            if (ProjectSerializer::saveToFile(audioEngine.getProjectCopy(), target, &err))
-            {
-                currentProjectFile = target;
-                setInfoText("Saved project: " + target.getFullPathName());
-            }
-            else
-            {
-                setInfoText("Save failed: " + err);
-            }
-        });
-}
-
-void MainComponent::openProjectDialog()
-{
-    activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Open Sluga Project",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
-        "*.sluga");
-
-    activeFileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
-            const auto f = fc.getResult();
-            if (!f.existsAsFile()) return;
-            Project loaded;
-            juce::String err;
-            if (ProjectSerializer::loadFromFile(f, loaded, &err))
-            {
-                audioEngine.stop();
-                audioEngine.setProject(loaded);
-                currentProjectFile = f;
-                setInfoText("Opened project: " + f.getFileName());
-                forceUiRefresh();
-            }
-            else
-            {
-                setInfoText("Failed to open project: " + err);
-            }
-        });
-}
-
-void MainComponent::importAudioDialog()
-{
-    activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Import Audio File",
-        juce::File::getSpecialLocation(juce::File::userMusicDirectory),
-        "*.wav;*.aiff;*.aif;*.flac;*.ogg;*.mp3");
-
-    activeFileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
-            const auto f = fc.getResult();
-            if (!f.existsAsFile()) return;
-            juce::String err;
-            if (audioEngine.importAudioFileToTrack(f, selectedTrackIndex, audioEngine.getPlayheadBeat(), &err))
-            {
-                setInfoText("Imported audio: " + f.getFileName());
-                forceUiRefresh();
-            }
-            else
-            {
-                setInfoText("Audio import error: " + err);
-            }
-        });
-}
-
-void MainComponent::exportWavDialog()
-{
-    activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Export Master Mixdown (24-bit Stereo WAV)",
-        juce::File::getSpecialLocation(juce::File::userMusicDirectory).getChildFile("Sluga_Master.wav"),
-        "*.wav");
-
-    activeFileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
-            const auto f = fc.getResult();
-            if (f == juce::File()) return;
-            const auto target = f.hasFileExtension(".wav") ? f : f.withFileExtension(".wav");
-            const auto p = audioEngine.getProjectCopy();
-            const double endB = std::max(16.0, p.loopEndBeat);
-            juce::String err;
-            if (audioEngine.exportMasterWav(target, 0.0, endB, 48000.0, &err))
-                setInfoText("Exported 24-bit WAV master to: " + target.getFullPathName());
-            else
-                setInfoText("WAV Export failed: " + err);
-        });
-}
-
 // =============================================================================
-// Keyboard Shortcuts + Computer Musical Typing (Ableton Live Style)
+// Keyboard Shortcuts + File Menu Shortcuts + Computer Musical Typing
 // =============================================================================
 bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* originatingComponent)
 {
     if (dynamic_cast<juce::TextEditor*>(originatingComponent) != nullptr)
         return false;
 
+    // 1. All File Menu shortcuts first (Alt+F, Alt+F4, Ctrl+N/O/W/S/Shift+S/Alt+S/I/Shift+I/Shift+E/,)
+    if (fileController.handleKeyPress(key, transportBar.getFileButton()))
+        return true;
+
+    // 2. Transport, View & Undo/Redo shortcuts
     if (key == juce::KeyPress::spaceKey)
     {
         audioEngine.togglePlay();
@@ -568,8 +496,6 @@ bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* origi
             return true;
         }
         if (ch == 'y') { audioEngine.redo(); forceUiRefresh(); return true; }
-        if (ch == 's') { saveProjectDialog(key.getModifiers().isShiftDown()); return true; }
-        if (ch == 'o') { openProjectDialog(); return true; }
         return false;
     }
 

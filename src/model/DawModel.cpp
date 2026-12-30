@@ -298,12 +298,16 @@ Track Track::makeNew(TrackType type, int index)
 Project Project::createEmptyProject()
 {
     Project p;
+    p.formatVersion = kProjectFormatVersion;
     p.title = "Untitled Sluga Project";
+    p.sampleRate = 48000.0;
+    p.bitDepth = 24;
     p.bpm = 120.0;
     p.keyRoot = 0;
     p.keyScale = ScaleType::NaturalMinor;
     p.loopStartBeat = 0.0;
     p.loopEndBeat = 16.0;
+    p.tempoMap = { { 0.0, 120.0 } };
     p.markers = {
         { 0.0, "Intro", juce::Colour(0xff38bdf8) },
         { 8.0, "Main",  juce::Colour(0xfff59e0b) }
@@ -314,11 +318,119 @@ Project Project::createEmptyProject()
     return p;
 }
 
+juce::StringArray Project::getBuiltInTemplateNames()
+{
+    return {
+        "Empty Studio (3 Tracks)",
+        "Sluga Demo Session (C Minor)",
+        "Rock Band & Fender Amps",
+        "Electronic Session Live (124 BPM)",
+        "Vocal & Acoustic Tracking"
+    };
+}
+
+Project Project::createBuiltInTemplate(const juce::String& templateKey)
+{
+    if (templateKey.containsIgnoreCase("Demo"))
+        return createDefaultDemoProject();
+
+    if (templateKey.containsIgnoreCase("Rock"))
+    {
+        Project p = createEmptyProject();
+        p.title = "Rock Band Session";
+        p.bpm = 128.0;
+        p.keyRoot = 4; // E
+        p.keyScale = ScaleType::PentatonicMinor;
+        p.tempoMap = { { 0.0, 128.0 } };
+        p.tracks.clear();
+
+        Track drums = Track::makeNew(TrackType::Drum, 0);
+        drums.name = "Rock Drums";
+        drums.devices[0].setParam("kit", 3.0f); // Punchy Rock
+
+        Track bass = Track::makeNew(TrackType::Guitar, 1);
+        bass.name = "Rumble Bass";
+        bass.devices[1].setParam("model", 4.0f);    // Rumble Bass
+        bass.devices[1].setParam("cabModel", 3.0f); // 1x15 Bass
+
+        Track gtrL = Track::makeNew(TrackType::Guitar, 2);
+        gtrL.name = "Tweed Rhythm L";
+        gtrL.pan = -0.65f;
+        gtrL.devices[1].setParam("model", 1.0f); // Tweed Crunch
+
+        Track gtrR = Track::makeNew(TrackType::Guitar, 3);
+        gtrR.name = "British Lead R";
+        gtrR.pan = 0.65f;
+        gtrR.devices[1].setParam("model", 2.0f); // British Drive
+
+        Track vox = Track::makeNew(TrackType::Audio, 4);
+        vox.name = "Lead Vocal";
+        vox.inputBus = "In 1 (Mic)";
+
+        p.tracks.push_back(std::move(drums));
+        p.tracks.push_back(std::move(bass));
+        p.tracks.push_back(std::move(gtrL));
+        p.tracks.push_back(std::move(gtrR));
+        p.tracks.push_back(std::move(vox));
+        return p;
+    }
+
+    if (templateKey.containsIgnoreCase("Electronic"))
+    {
+        Project p = createDefaultDemoProject();
+        p.title = "Electronic Live Set";
+        p.bpm = 124.0;
+        p.tempoMap = { { 0.0, 124.0 } };
+        p.tracks[0].devices[0].setParam("kit", 2.0f); // 909 House
+        return p;
+    }
+
+    if (templateKey.containsIgnoreCase("Vocal"))
+    {
+        Project p = createEmptyProject();
+        p.title = "Vocal & Acoustic Session";
+        p.bpm = 96.0;
+        p.keyRoot = 7; // G
+        p.keyScale = ScaleType::Major;
+        p.tempoMap = { { 0.0, 96.0 } };
+        p.tracks.clear();
+
+        Track vox = Track::makeNew(TrackType::Audio, 0);
+        vox.name = "Lead Vocal";
+        vox.inputBus = "In 1 (Mic)";
+        vox.sendADb = -12.0f;
+
+        Track backing = Track::makeNew(TrackType::Audio, 1);
+        backing.name = "Vocal Double";
+        backing.inputBus = "In 1 (Mic)";
+        backing.sendADb = -10.0f;
+
+        Track acGtr = Track::makeNew(TrackType::Audio, 2);
+        acGtr.name = "Acoustic Guitar";
+        acGtr.inputBus = "In 2 (Line)";
+
+        Track keys = Track::makeNew(TrackType::Midi, 3);
+        keys.name = "Warm Keys";
+
+        p.tracks.push_back(std::move(vox));
+        p.tracks.push_back(std::move(backing));
+        p.tracks.push_back(std::move(acGtr));
+        p.tracks.push_back(std::move(keys));
+        return p;
+    }
+
+    return createEmptyProject();
+}
+
 Project Project::createDefaultDemoProject()
 {
     Project p;
+    p.formatVersion = kProjectFormatVersion;
     p.title = "Sluga Studio Session (C Minor)";
+    p.sampleRate = 48000.0;
+    p.bitDepth = 24;
     p.bpm = 118.0;
+    p.tempoMap = { { 0.0, 118.0 } };
     p.timeSigNumerator = 4;
     p.timeSigDenominator = 4;
     p.keyRoot = 0; // C

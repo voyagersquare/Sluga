@@ -5,6 +5,7 @@
 #include "ui/BrowserPanel.h"
 #include "ui/ConsoleMixerView.h"
 #include "ui/DeviceChainView.h"
+#include "ui/FileMenuController.h"
 #include "ui/InspectorPanel.h"
 #include "ui/PianoRollView.h"
 #include "ui/SessionView.h"
@@ -14,6 +15,7 @@
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <functional>
 #include <memory>
 #include <set>
 
@@ -30,7 +32,8 @@ enum class BottomTab
 
 class MainComponent : public juce::Component,
                       public juce::Timer,
-                      public juce::KeyListener
+                      public juce::KeyListener,
+                      public juce::FileDragAndDropTarget
 {
 public:
     explicit MainComponent(bool startAudioHardware = true);
@@ -40,13 +43,27 @@ public:
     void resized() override;
     void timerCallback() override;
 
-    // Keyboard shortcuts + Ableton-style QWERTY musical typing
+    // Keyboard shortcuts + File menu shortcuts (Alt+F, Ctrl+N/O/W/S/I/E/,, Alt+F4) + QWERTY typing
     using juce::Component::keyPressed;
     using juce::Component::keyStateChanged;
     bool keyPressed(const juce::KeyPress& key, juce::Component* originatingComponent) override;
     bool keyStateChanged(bool isKeyDown, juce::Component* originatingComponent) override;
 
-    // Programmatic view helpers (also used by automated UI snapshot preview)
+    // Global Drag-and-Drop (.sluga projects, MIDI files, audio files)
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
+
+    // Window lifecycle & Explorer integration hooks
+    void requestApplicationClose();
+    void openProjectFromExternalPath(const juce::File& slugaFile);
+    void checkCrashRecoveryOnStartup();
+    void markCleanShutdown();
+    juce::String getWindowTitle() const;
+
+    std::function<void(const juce::String&)> onWindowTitleChanged;
+    std::function<void()> onQuitApproved;
+
+    // Programmatic view helpers
     void setMainViewMode(MainViewMode mode);
     void setBottomTab(BottomTab tab);
     void selectTrack(int trackIndex);
@@ -54,20 +71,18 @@ public:
 
     AudioEngine& getAudioEngine() { return audioEngine; }
     ArrangementView& getArrangementView() { return arrangementView; }
+    FileMenuController& getFileMenuController() { return fileController; }
 
 private:
-    void showFileMenu();
     void showEditMenu();
     void showStudioMenu();
     void openAudioSettingsDialog();
-    void saveProjectDialog(bool forceSaveAs);
-    void openProjectDialog();
-    void importAudioDialog();
-    void exportWavDialog();
     void setInfoText(const juce::String& text);
+    void updateWindowTitleIfNeeded();
 
     SlugaLookAndFeel lookAndFeel;
     AudioEngine audioEngine;
+    FileMenuController fileController;
 
     TransportBar transportBar;
     InspectorPanel inspectorPanel;
@@ -92,12 +107,11 @@ private:
     bool showBottomDock = true;
     int selectedTrackIndex = 0;
 
-    juce::File currentProjectFile;
-    juce::String infoViewText = "Ready - Press Space to play demo session, Tab to switch Arrangement/Session/Split, or A-K to play live notes.";
+    juce::String lastWindowTitle;
+    juce::String infoViewText = "Ready - Press Space to play demo session, Alt+F for File Menu, Tab to switch Arrangement/Session/Split, or A-K to play notes.";
     int keyboardOctave = 4;
     std::set<int> heldQwertyNotes;
 
-    std::unique_ptr<juce::FileChooser> activeFileChooser;
     juce::Rectangle<int> bottomTabBarRect;
     juce::Rectangle<int> statusBarRect;
 };

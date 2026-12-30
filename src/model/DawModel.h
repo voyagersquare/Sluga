@@ -82,6 +82,8 @@ enum class DeviceType
     Vst3Plugin
 };
 
+constexpr int kProjectFormatVersion = 2;
+
 struct DeviceState
 {
     juce::String id;
@@ -90,6 +92,7 @@ struct DeviceState
     bool bypassed = false;
     int presetIndex = 0;
     juce::String pluginIdentifier; // VST3 identifier string when type == Vst3Plugin
+    juce::String vst3StateBase64;  // Persisted VST3 binary preset/state chunk
     std::map<juce::String, float> params;
 
     float getParam(const juce::String& key, float defaultVal) const;
@@ -124,6 +127,9 @@ struct Track
     TrackType type = TrackType::Midi;
     juce::Colour colour { 0xff38bdf8 };
 
+    juce::String inputBus = "In 1-2";
+    juce::String outputBus = "Master";
+
     float volumeDb = 0.0f;   // -60..+6 dB
     float trimDb = 0.0f;     // Fender Studio Pro 8.2 Trim Automation offset (-18..+18 dB)
     float pan = 0.0f;        // -1..+1
@@ -156,6 +162,12 @@ struct Marker
     juce::Colour colour { 0xfff59e0b };
 };
 
+struct TempoEvent
+{
+    double beat = 0.0;
+    double bpm = 120.0;
+};
+
 struct ChordEvent
 {
     double startBeat = 0.0;
@@ -179,7 +191,15 @@ enum class LaunchQuantize
 
 struct Project
 {
+    int formatVersion = kProjectFormatVersion;
     juce::String title = "Sluga Studio Session";
+    juce::String author;
+    juce::String notes;
+    juce::String projectDirectory;
+
+    double sampleRate = 48000.0; // 44100, 48000, 88200, 96000, 192000
+    int bitDepth = 24;           // 16, 24, 32 (32-bit float)
+
     double bpm = 120.0;
     int timeSigNumerator = 4;
     int timeSigDenominator = 4;
@@ -207,12 +227,15 @@ struct Project
         "5 Bridge", "6 Drop", "7 Outro", "8 Jam"
     };
 
+    std::vector<TempoEvent> tempoMap;
     std::vector<Marker> markers;
     std::vector<ChordEvent> chordTrack;
     std::vector<Track> tracks;
 
     static Project createDefaultDemoProject();
     static Project createEmptyProject();
+    static Project createBuiltInTemplate(const juce::String& templateKey);
+    static juce::StringArray getBuiltInTemplateNames();
 };
 
 juce::String makeUniqueId(const juce::String& prefix);

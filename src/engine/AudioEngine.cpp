@@ -1,5 +1,6 @@
 #include "engine/AudioEngine.h"
 #include "model/ProjectSerializer.h"
+#include "services/FileUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,7 +146,7 @@ Project AudioEngine::getProjectCopy() const
     return project;
 }
 
-void AudioEngine::setProject(const Project& newProject, bool pushUndo)
+void AudioEngine::setProject(const Project& newProject, bool pushUndo, bool resetDirty)
 {
     const juce::ScopedLock sl(projectLock);
     if (pushUndo)
@@ -156,20 +157,48 @@ void AudioEngine::setProject(const Project& newProject, bool pushUndo)
     for (auto& rt : runtimes)
         rt->resetAllNotes();
 
+    const juce::File baseDir = project.projectDirectory.isNotEmpty()
+        ? juce::File(project.projectDirectory)
+        : juce::File();
+
     // Reload any referenced audio files that aren't decoded in memory yet
     for (auto& track : project.tracks)
     {
         for (auto& clip : track.arrangementClips)
+        {
             if (clip.type == ClipType::Audio && !clip.audio.isValid() && clip.audio.sourceFilePath.isNotEmpty())
-                loadAudioFile(juce::File(clip.audio.sourceFilePath), clip.audio);
+            {
+                const auto resolved = FileUtils::resolveMediaPath(clip.audio.sourceFilePath, baseDir);
+                if (resolved.existsAsFile())
+                {
+                    const auto savedRel = clip.audio.sourceFilePath;
+                    if (loadAudioFile(resolved, clip.audio))
+                        clip.audio.sourceFilePath = savedRel;
+                }
+            }
+        }
 
         for (auto& opt : track.sessionClips)
+        {
             if (opt && opt->type == ClipType::Audio && !opt->audio.isValid() && opt->audio.sourceFilePath.isNotEmpty())
-                loadAudioFile(juce::File(opt->audio.sourceFilePath), opt->audio);
+            {
+                const auto resolved = FileUtils::resolveMediaPath(opt->audio.sourceFilePath, baseDir);
+                if (resolved.existsAsFile())
+                {
+                    const auto savedRel = opt->audio.sourceFilePath;
+                    if (loadAudioFile(resolved, opt->audio))
+                        opt->audio.sourceFilePath = savedRel;
+                }
+            }
+        }
     }
 
     if (selectedTrackIndexAtomic.load() >= static_cast<int>(project.tracks.size()))
         selectedTrackIndexAtomic.store(std::max(0, static_cast<int>(project.tracks.size()) - 1));
+
+    const uint64_t nextRev = projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (resetDirty)
+        savedRevisionAtomic.store(nextRev, std::memory_order_relaxed);
 }
 
 void AudioEngine::mutateProject(const std::function<void(Project&)>& mutator, bool pushUndo)
@@ -181,6 +210,63 @@ void AudioEngine::mutateProject(const std::function<void(Project&)>& mutator, bo
     ensureRuntimeCount(project.tracks.size());
     if (selectedTrackIndexAtomic.load() >= static_cast<int>(project.tracks.size()))
         selectedTrackIndexAtomic.store(std::max(0, static_cast<int>(project.tracks.size()) - 1));
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AudioEngine::clearUndoHistory()
+{
+    const juce::ScopedLock sl(projectLock);
+    history.clear();
+}
+
+void AudioEngine::captureAllPluginStates(Project& targetProject)
+{
+    for (auto& track : targetProject.tracks)
+    {
+        for (auto& dev : track.devices)
+        {
+            if (dev.type == DeviceType::Vst3Plugin)
+            {
+                const auto state = pluginHost.getPluginStateBase64(dev.id);
+                if (state.isNotEmpty())
+                    dev.vst3StateBase64 = state;
+            }
+        }
+    }
+}
+
+void AudioEngine::restoreAllPluginStates(const Project& sourceProject)
+{
+    for (const auto& track : sourceProject.tracks)
+    {
+        for (const auto& dev : track.devices)
+        {
+            if (dev.type == DeviceType::Vst3Plugin && dev.pluginIdentifier.isNotEmpty())
+            {
+                auto inst = pluginHost.getOrCreateInstance(dev.id, dev.pluginIdentifier, currentSampleRate, currentBlockSize);
+                if (inst && dev.vst3StateBase64.isNotEmpty())
+                    pluginHost.setPluginStateBase64(dev.id, dev.vst3StateBase64);
+            }
+        }
+    }
+}
+
+void AudioEngine::applyProjectSampleRate(double requestedSampleRate)
+{
+    const double sr = std::clamp(requestedSampleRate, 44100.0, 192000.0);
+    if (audioDeviceStarted)
+    {
+        auto setup = deviceManager.getAudioDeviceSetup();
+        if (std::abs(setup.sampleRate - sr) > 1.0)
+        {
+            setup.sampleRate = sr;
+            deviceManager.setAudioDeviceSetup(setup, true);
+        }
+    }
+    else
+    {
+        prepareOffline(sr, currentBlockSize);
+    }
 }
 
 bool AudioEngine::undo()
@@ -194,6 +280,7 @@ bool AudioEngine::undo()
         return false;
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -208,6 +295,7 @@ bool AudioEngine::redo()
         return false;
     project = std::move(restored);
     ensureRuntimeCount(project.tracks.size());
+    projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

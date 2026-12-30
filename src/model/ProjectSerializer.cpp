@@ -1,4 +1,5 @@
 #include "model/ProjectSerializer.h"
+#include "services/FileUtils.h"
 
 namespace sluga
 {
@@ -6,7 +7,7 @@ namespace sluga
 namespace
 {
 
-juce::var serializeClip(const Clip& c)
+juce::var serializeClip(const Clip& c, const juce::File& relativeBaseDir)
 {
     auto* obj = new juce::DynamicObject();
     obj->setProperty("id", c.id);
@@ -21,7 +22,14 @@ juce::var serializeClip(const Clip& c)
     obj->setProperty("gainDb", c.gainDb);
     obj->setProperty("fadeInBeats", c.fadeInBeats);
     obj->setProperty("fadeOutBeats", c.fadeOutBeats);
-    obj->setProperty("audioFilePath", c.audio.sourceFilePath);
+
+    juce::String storedAudioPath = c.audio.sourceFilePath;
+    if (storedAudioPath.isNotEmpty() && relativeBaseDir != juce::File())
+    {
+        const auto resolved = FileUtils::resolveMediaPath(storedAudioPath, relativeBaseDir);
+        storedAudioPath = FileUtils::makeRelativeIfInside(resolved, relativeBaseDir);
+    }
+    obj->setProperty("audioFilePath", storedAudioPath);
 
     juce::Array<juce::var> notesArr;
     for (const auto& n : c.notes)
@@ -80,6 +88,8 @@ juce::var serializeDevice(const DeviceState& d)
     obj->setProperty("bypassed", d.bypassed);
     obj->setProperty("presetIndex", d.presetIndex);
     obj->setProperty("pluginIdentifier", d.pluginIdentifier);
+    if (d.vst3StateBase64.isNotEmpty())
+        obj->setProperty("vst3StateBase64", d.vst3StateBase64);
 
     auto* pObj = new juce::DynamicObject();
     for (const auto& [k, val] : d.params)
@@ -97,6 +107,7 @@ DeviceState deserializeDevice(const juce::var& v)
     d.bypassed = static_cast<bool>(v.getProperty("bypassed", false));
     d.presetIndex = static_cast<int>(v.getProperty("presetIndex", 0));
     d.pluginIdentifier = v.getProperty("pluginIdentifier", "").toString();
+    d.vst3StateBase64 = v.getProperty("vst3StateBase64", "").toString();
 
     if (auto* pObj = v.getProperty("params", {}).getDynamicObject())
     {
@@ -108,12 +119,16 @@ DeviceState deserializeDevice(const juce::var& v)
 
 } // namespace
 
-juce::String ProjectSerializer::toJson(const Project& p)
+juce::String ProjectSerializer::toJson(const Project& p, const juce::File& relativeBaseDir)
 {
     auto* root = new juce::DynamicObject();
     root->setProperty("format", "sluga-project");
-    root->setProperty("version", 1);
+    root->setProperty("version", kProjectFormatVersion);
     root->setProperty("title", p.title);
+    root->setProperty("author", p.author);
+    root->setProperty("notes", p.notes);
+    root->setProperty("sampleRate", p.sampleRate);
+    root->setProperty("bitDepth", p.bitDepth);
     root->setProperty("bpm", p.bpm);
     root->setProperty("timeSigNum", p.timeSigNumerator);
     root->setProperty("timeSigDen", p.timeSigDenominator);
@@ -136,6 +151,26 @@ juce::String ProjectSerializer::toJson(const Project& p)
     for (const auto& s : p.sceneNames)
         scenesArr.add(s);
     root->setProperty("sceneNames", scenesArr);
+
+    juce::Array<juce::var> tempoArr;
+    if (p.tempoMap.empty())
+    {
+        auto* t0 = new juce::DynamicObject();
+        t0->setProperty("beat", 0.0);
+        t0->setProperty("bpm", p.bpm);
+        tempoArr.add(juce::var(t0));
+    }
+    else
+    {
+        for (const auto& te : p.tempoMap)
+        {
+            auto* tObj = new juce::DynamicObject();
+            tObj->setProperty("beat", te.beat);
+            tObj->setProperty("bpm", te.bpm);
+            tempoArr.add(juce::var(tObj));
+        }
+    }
+    root->setProperty("tempoMap", tempoArr);
 
     juce::Array<juce::var> markersArr;
     for (const auto& m : p.markers)
@@ -171,6 +206,8 @@ juce::String ProjectSerializer::toJson(const Project& p)
         tObj->setProperty("name", t.name);
         tObj->setProperty("type", static_cast<int>(t.type));
         tObj->setProperty("colour", t.colour.toString());
+        tObj->setProperty("inputBus", t.inputBus);
+        tObj->setProperty("outputBus", t.outputBus);
         tObj->setProperty("volumeDb", t.volumeDb);
         tObj->setProperty("trimDb", t.trimDb);
         tObj->setProperty("pan", t.pan);
@@ -189,14 +226,14 @@ juce::String ProjectSerializer::toJson(const Project& p)
 
         juce::Array<juce::var> arrClips;
         for (const auto& c : t.arrangementClips)
-            arrClips.add(serializeClip(c));
+            arrClips.add(serializeClip(c, relativeBaseDir));
         tObj->setProperty("arrangementClips", arrClips);
 
         juce::Array<juce::var> sessClips;
         for (int s = 0; s < kNumSessionScenes; ++s)
         {
             if (t.sessionClips[static_cast<size_t>(s)].has_value())
-                sessClips.add(serializeClip(*t.sessionClips[static_cast<size_t>(s)]));
+                sessClips.add(serializeClip(*t.sessionClips[static_cast<size_t>(s)], relativeBaseDir));
             else
                 sessClips.add(juce::var());
         }
@@ -238,24 +275,58 @@ juce::String ProjectSerializer::toJson(const Project& p)
 
 bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProject, juce::String* errorMessage)
 {
+    if (jsonText.trim().isEmpty())
+    {
+        if (errorMessage) *errorMessage = "Datoteka projekta je prazna ili ostecena.";
+        return false;
+    }
+
     juce::var parsed;
     const auto res = juce::JSON::parse(jsonText, parsed);
     if (res.failed() || !parsed.isObject())
     {
         if (errorMessage)
-            *errorMessage = res.getErrorMessage();
+            *errorMessage = "Datoteka projekta je ostecena (neispravan JSON): " + res.getErrorMessage();
+        return false;
+    }
+
+    const auto fmt = parsed.getProperty("format", "").toString();
+    if (fmt != "sluga-project")
+    {
+        if (errorMessage)
+            *errorMessage = "Nepoznat format datoteke (ocekivan 'sluga-project', pronadjen '" + fmt + "').";
+        return false;
+    }
+
+    const int version = static_cast<int>(parsed.getProperty("version", 0));
+    if (version < 1 || version > kProjectFormatVersion)
+    {
+        if (errorMessage)
+            *errorMessage = "Nepodrzana verzija projekta (" + juce::String(version)
+                          + "). Ova verzija Sluga DAW podrzava verzije 1-" + juce::String(kProjectFormatVersion) + ".";
         return false;
     }
 
     Project p;
+    p.formatVersion = version;
     p.title = parsed.getProperty("title", "Sluga Project").toString();
-    p.bpm = std::clamp(static_cast<double>(parsed.getProperty("bpm", 120.0)), 40.0, 260.0);
-    p.timeSigNumerator = std::clamp(static_cast<int>(parsed.getProperty("timeSigNum", 4)), 2, 12);
+    p.author = parsed.getProperty("author", "").toString();
+    p.notes = parsed.getProperty("notes", "").toString();
+    p.sampleRate = std::clamp(static_cast<double>(parsed.getProperty("sampleRate", 48000.0)), 44100.0, 192000.0);
+    p.bitDepth = static_cast<int>(parsed.getProperty("bitDepth", 24));
+    if (p.bitDepth != 16 && p.bitDepth != 24 && p.bitDepth != 32)
+        p.bitDepth = 24;
+
+    p.bpm = std::clamp(static_cast<double>(parsed.getProperty("bpm", 120.0)), 20.0, 300.0);
+    p.timeSigNumerator = std::clamp(static_cast<int>(parsed.getProperty("timeSigNum", 4)), 1, 16);
     p.timeSigDenominator = static_cast<int>(parsed.getProperty("timeSigDen", 4));
-    p.keyRoot = static_cast<int>(parsed.getProperty("keyRoot", 0)) % 12;
+    if (p.timeSigDenominator != 2 && p.timeSigDenominator != 4 && p.timeSigDenominator != 8 && p.timeSigDenominator != 16)
+        p.timeSigDenominator = 4;
+
+    p.keyRoot = ((static_cast<int>(parsed.getProperty("keyRoot", 0)) % 12) + 12) % 12;
     p.keyScale = static_cast<ScaleType>(static_cast<int>(parsed.getProperty("keyScale", 1)));
     p.loopEnabled = static_cast<bool>(parsed.getProperty("loopEnabled", true));
-    p.loopStartBeat = static_cast<double>(parsed.getProperty("loopStartBeat", 0.0));
+    p.loopStartBeat = std::max(0.0, static_cast<double>(parsed.getProperty("loopStartBeat", 0.0)));
     p.loopEndBeat = std::max(p.loopStartBeat + 1.0, static_cast<double>(parsed.getProperty("loopEndBeat", 16.0)));
     p.metronomeEnabled = static_cast<bool>(parsed.getProperty("metronomeEnabled", false));
     p.metronomeMode = static_cast<MetronomeMode>(static_cast<int>(parsed.getProperty("metronomeMode", 1)));
@@ -272,6 +343,19 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
         for (int i = 0; i < std::min(kNumSessionScenes, scenesArr->size()); ++i)
             p.sceneNames[static_cast<size_t>(i)] = (*scenesArr)[i].toString();
     }
+
+    if (auto* tempoArr = parsed.getProperty("tempoMap", {}).getArray())
+    {
+        for (const auto& tv : *tempoArr)
+        {
+            p.tempoMap.push_back({
+                std::max(0.0, static_cast<double>(tv.getProperty("beat", 0.0))),
+                std::clamp(static_cast<double>(tv.getProperty("bpm", p.bpm)), 20.0, 300.0)
+            });
+        }
+    }
+    if (p.tempoMap.empty())
+        p.tempoMap.push_back({ 0.0, p.bpm });
 
     if (auto* markersArr = parsed.getProperty("markers", {}).getArray())
     {
@@ -309,6 +393,8 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
             t.name = tv.getProperty("name", "Track").toString();
             t.type = static_cast<TrackType>(static_cast<int>(tv.getProperty("type", 0)));
             t.colour = juce::Colour::fromString(tv.getProperty("colour", "ff38bdf8").toString());
+            t.inputBus = tv.getProperty("inputBus", "In 1-2").toString();
+            t.outputBus = tv.getProperty("outputBus", "Master").toString();
             t.volumeDb = static_cast<float>(tv.getProperty("volumeDb", 0.0));
             t.trimDb = static_cast<float>(tv.getProperty("trimDb", 0.0));
             t.pan = static_cast<float>(tv.getProperty("pan", 0.0));
@@ -375,11 +461,11 @@ bool ProjectSerializer::fromJson(const juce::String& jsonText, Project& outProje
 
 bool ProjectSerializer::saveToFile(const Project& project, const juce::File& file, juce::String* errorMessage)
 {
-    const auto json = toJson(project);
-    if (!file.replaceWithText(json))
+    const auto json = toJson(project, file.getParentDirectory());
+    juce::String err;
+    if (!FileUtils::atomicWriteTextFile(file, json, err))
     {
-        if (errorMessage)
-            *errorMessage = "Could not write project file: " + file.getFullPathName();
+        if (errorMessage) *errorMessage = err;
         return false;
     }
     return true;
@@ -390,10 +476,30 @@ bool ProjectSerializer::loadFromFile(const juce::File& file, Project& outProject
     if (!file.existsAsFile())
     {
         if (errorMessage)
-            *errorMessage = "Project file does not exist: " + file.getFullPathName();
+            *errorMessage = "Datoteka projekta ne postoji: " + file.getFullPathName();
         return false;
     }
-    return fromJson(file.loadFileAsString(), outProject, errorMessage);
+    if (!file.hasReadAccess())
+    {
+        if (errorMessage)
+            *errorMessage = "Nema dozvole za citanje datoteke (ili je zakljucana): " + file.getFullPathName();
+        return false;
+    }
+
+    juce::MemoryBlock bytes;
+    if (!file.loadFileAsData(bytes))
+    {
+        if (errorMessage)
+            *errorMessage = "Nije moguce ucitati datoteku (moguce zakljucana ili nedostupna): " + file.getFullPathName();
+        return false;
+    }
+
+    const auto text = juce::String::fromUTF8(static_cast<const char*>(bytes.getData()), static_cast<int>(bytes.getSize()));
+    if (!fromJson(text, outProject, errorMessage))
+        return false;
+
+    outProject.projectDirectory = file.getParentDirectory().getFullPathName();
+    return true;
 }
 
 } // namespace sluga

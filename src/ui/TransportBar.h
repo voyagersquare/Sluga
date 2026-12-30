@@ -26,6 +26,7 @@ public:
     void syncFromEngine(const Project& proj, const EngineTelemetry& tel);
     void setActiveViewMode(MainViewMode mode);
     void setPanelToggles(bool showInspector, bool showBrowser, bool showBottom);
+    juce::Component* getFileButton() { return &fileBtn; }
 
     // Callbacks to MainComponent
     std::function<void()> onFileMenu;

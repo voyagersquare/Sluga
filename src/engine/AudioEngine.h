@@ -62,8 +62,19 @@ public:
 
     // Thread-safe project access & mutations
     Project getProjectCopy() const;
-    void setProject(const Project& newProject, bool pushUndo = true);
+    void setProject(const Project& newProject, bool pushUndo = true, bool resetDirty = false);
     void mutateProject(const std::function<void(Project&)>& mutator, bool pushUndo = true);
+    void clearUndoHistory();
+
+    bool isDirty() const { return projectRevisionAtomic.load(std::memory_order_relaxed) != savedRevisionAtomic.load(std::memory_order_relaxed); }
+    void markProjectClean() { savedRevisionAtomic.store(projectRevisionAtomic.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+    void markProjectDirty() { projectRevisionAtomic.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t getProjectRevision() const { return projectRevisionAtomic.load(std::memory_order_relaxed); }
+
+    void captureAllPluginStates(Project& targetProject);
+    void restoreAllPluginStates(const Project& sourceProject);
+    void applyProjectSampleRate(double requestedSampleRate);
+    double getCurrentSampleRate() const { return currentSampleRate; }
 
     bool undo();
     bool redo();
@@ -194,11 +205,13 @@ private:
     std::vector<float> recLeft;
     std::vector<float> recRight;
 
-    // Transport atomics
+    // Transport & dirty state atomics
     std::atomic<bool> playingAtomic { false };
     std::atomic<bool> recordingAtomic { false };
     std::atomic<double> playheadBeatAtomic { 0.0 };
     std::atomic<int> selectedTrackIndexAtomic { 0 };
+    std::atomic<uint64_t> projectRevisionAtomic { 0 };
+    std::atomic<uint64_t> savedRevisionAtomic { 0 };
     std::atomic<float> masterPeakL { 0.0f }, masterPeakR { 0.0f }, masterRmsL { 0.0f }, masterRmsR { 0.0f };
     std::atomic<float> cpuLoadAtomic { 0.0f };
 

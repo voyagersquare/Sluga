@@ -18,6 +18,7 @@ public:
 
     void scanDefaultVst3Directories();
     std::vector<juce::PluginDescription> getAvailablePlugins() const;
+    bool hasPluginIdentifier(const juce::String& pluginIdentifier) const;
 
     // Create/retrieve a live plugin instance bound to a DeviceState id
     std::shared_ptr<juce::AudioPluginInstance> getOrCreateInstance(const juce::String& deviceId,
@@ -25,6 +26,9 @@ public:
                                                                    double sampleRate,
                                                                    int blockSize,
                                                                    juce::String* errorOut = nullptr);
+
+    juce::String getPluginStateBase64(const juce::String& deviceId) const;
+    bool setPluginStateBase64(const juce::String& deviceId, const juce::String& base64State);
 
     void removeInstance(const juce::String& deviceId);
     void prepareAllInstances(double sampleRate, int blockSize);

@@ -43,7 +43,7 @@ set(SLUGA_COMMON_DEFS
 )
 
 # =============================================================================
-# Core Engine & DSP Library (Model + Music Theory + DSP + Audio Engine + Host)
+# Core Engine, Services & DSP Library (Model + Services + DSP + Engine + Host)
 # =============================================================================
 add_library(SlugaCore STATIC
     src/model/MusicTheory.h
@@ -52,6 +52,20 @@ add_library(SlugaCore STATIC
     src/model/DawModel.cpp
     src/model/ProjectSerializer.h
     src/model/ProjectSerializer.cpp
+    src/services/FileUtils.h
+    src/services/FileUtils.cpp
+    src/services/PreferencesManager.h
+    src/services/PreferencesManager.cpp
+    src/services/RecentFilesManager.h
+    src/services/RecentFilesManager.cpp
+    src/services/ProjectManager.h
+    src/services/ProjectManager.cpp
+    src/services/AutoSaveService.h
+    src/services/AutoSaveService.cpp
+    src/services/ImportService.h
+    src/services/ImportService.cpp
+    src/services/ExportService.h
+    src/services/ExportService.cpp
     src/dsp/Instruments.h
     src/dsp/Instruments.cpp
     src/dsp/Effects.h
@@ -103,6 +117,10 @@ target_sources(Sluga PRIVATE
     src/Main.cpp
     src/ui/SlugaLookAndFeel.h
     src/ui/SlugaLookAndFeel.cpp
+    src/ui/FileDialogs.h
+    src/ui/FileDialogs.cpp
+    src/ui/FileMenuController.h
+    src/ui/FileMenuController.cpp
     src/ui/TransportBar.h
     src/ui/TransportBar.cpp
     src/ui/InspectorPanel.h

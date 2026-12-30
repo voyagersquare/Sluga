@@ -41,13 +41,22 @@
 
 | Prečac | Radnja |
 |---|---|
+| `Alt + F` | Otvori **File** meni (navigacija tipkovnicom) |
+| `Ctrl + N` | New Project... (dijalog + `Audio`, `MIDI`, `Backups`, `Exports`) |
+| `Ctrl + O` | Open Project... |
+| `Ctrl + W` | Close Project |
+| `Ctrl + S` / `Ctrl + Shift + S` | Save (atomsko spremanje) / Save As... |
+| `Ctrl + Alt + S` | Save New Version (`_v02`, `_v03`...) |
+| `Ctrl + I` / `Ctrl + Shift + I` | Import Audio Files... / Import MIDI File... |
+| `Ctrl + Shift + E` | Export Audio Mixdown... |
+| `Ctrl + ,` | Preferences... (Auto-Save interval, broj kopija, zadani SR/bit depth) |
+| `Alt + F4` | Exit (uz provjeru nespremljenih promjena) |
 | `Space` | Play / Stop |
 | `Tab` | Prebacivanje: Arrangement → Session → Split |
 | `L` | Uključi / isključi Loop |
 | `Home` | Povratak na Takt 1 |
 | `F1` / `F2` / `F3` / `F4` | Device Chain / Piano Roll / Pattern Sequencer / Console Mixer |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo |
-| `Ctrl + S` / `Ctrl + O` | Spremi / Otvori `.sluga` projekt |
 | `A W S E D F T G Y H U J K` | Sviranje nota uživo (računalna tipkovnica) |
 | `Z` / `X` | Oktava dolje / gore za sviranje tipkovnicom |
 
@@ -59,7 +68,7 @@
 Svaki push na `main` granu automatski kompajlira nativnu Windows 11 x64 verziju putem `.github/workflows/build.yml`. Preuzmite `Sluga-Windows-11-x64.zip` pod karticom **Actions** na GitHub repozitoriju.
 
 ### 2. Lokalna izgradnja na Windows 11
-Preduvjeti: **Visual Studio 2022** (Desktop development with C++) i **CMake 3.22+**.
+Preduvjeti: **Visual Studio 2022 ili 2026** (Desktop development with C++) i **CMake 3.22+**.
 
 ```powershell
 .\scripts\build-windows.ps1
@@ -67,6 +76,13 @@ Preduvjeti: **Visual Studio 2022** (Desktop development with C++) i **CMake 3.22
 
 Izvršna datoteka nastaje u:
 `build-win\Sluga_artefacts\Release\Sluga.exe`
+
+Opcionalno registrirajte `.sluga` datoteke u Windows 11 Exploreru (za otvaranje dvoklikom, bez administratorskih prava):
+```powershell
+.\scripts\register-sluga-filetype.ps1 -ExePath ".\build-win\Sluga_artefacts\Release\Sluga.exe"
+```
+
+*(Za opcije `Import > Audio from Video...` i `Export > MP3`, instalirajte FFmpeg putem `winget install Gyan.FFmpeg` ili postavite putanju u `File > Preferences...`.)*
 
 ### 3. Izgradnja na Linuxu (razvoj i testiranje)
 ```bash
@@ -81,29 +97,39 @@ ctest --test-dir build --output-on-failure
 
 ```text
 src/
-├── Main.cpp                     # JUCEApplication + Windows 11 DWM Dark Titlebar
+├── Main.cpp                        # JUCEApplication + Win11 Dark Titlebar + Explorer .sluga open + Crash Recovery
 ├── model/
-│   ├── MusicTheory.h/.cpp       # Skale, Chord Assistant, Live 12 MIDI generatori
-│   ├── DawModel.h/.cpp          # Projekt, Track, Clip, Automatizacija, Demo sesija, Undo
-│   └── ProjectSerializer.h/.cpp # .sluga JSON serijalizacija
+│   ├── MusicTheory.h/.cpp          # Skale, Chord Assistant, Live 12 MIDI generatori
+│   ├── DawModel.h/.cpp             # Projekt v2 (SR, bit depth, tempo mapa, routing, VST3 state), predlošci
+│   └── ProjectSerializer.h/.cpp    # Verzija formata, relativne putanje, atomska JSON serijalizacija
+├── services/                       # Logika potpuno odvojena od sučelja i real-time audio threada
+│   ├── FileUtils.h/.cpp            # Atomsko pisanje (temp + replace), Unicode/duge Win putanje, Recycle Bin
+│   ├── PreferencesManager.h/.cpp   # Postavke (Auto-Save interval, max kopija, zadani SR/bit depth, FFmpeg)
+│   ├── RecentFilesManager.h/.cpp   # Zadnjih 10 projekata + Clear List
+│   ├── ProjectManager.h/.cpp       # New/Template/Open/Missing Assets/Save/Version/Copy+Media/Revert/Cleanup
+│   ├── AutoSaveService.h/.cpp      # Auto-Save u Backups/ (zadnjih 10) + Crash Recovery lockfile
+│   ├── ImportService.h/.cpp        # Audio (+Lagrange resample), MIDI (+tempo/kanali), Tracks, Video->Audio
+│   └── ExportService.h/.cpp        # Ne-blokirajući WAV/AIFF/FLAC/MP3, Stems, Loop, MIDI, Dither, Normalize, Tail
 ├── dsp/
-│   ├── Instruments.h/.cpp       # SlugaPolySynth, ImpactDrumRack
-│   └── Effects.h/.cpp           # FenderAmpSim, ParametricEQ, StudioComp, Verb, Delay, Limiter
+│   ├── Instruments.h/.cpp          # SlugaPolySynth, ImpactDrumRack
+│   └── Effects.h/.cpp              # FenderAmpSim, ParametricEQ, StudioComp, Verb, Delay, Limiter
 ├── engine/
-│   ├── AudioEngine.h/.cpp       # Real-time mikser, Transport, Session Launcher, Snimanje, WAV Export
-│   └── PluginHost.h/.cpp        # Nativni VST3 skener i prozori za pluginove
+│   ├── AudioEngine.h/.cpp          # Real-time mikser, dirty tracking, VST3 state capture/restore
+│   └── PluginHost.h/.cpp           # Nativni VST3 skener, stanje i prozori za pluginove
 └── ui/
-    ├── SlugaLookAndFeel.h/.cpp  # Tamna studijska tema, potenciometri, faderi, LED mjerači
-    ├── TransportBar.h/.cpp      # Gornja transport i kontrolna traka
-    ├── InspectorPanel.h/.cpp    # Channel Overview + Trim + Chord Assistant
-    ├── BrowserPanel.h/.cpp      # Smart Browser + VST3 skener
-    ├── ArrangementView.h/.cpp   # Overview, Markeri, Chord Track, Clipovi, Automatizacija
-    ├── SessionView.h/.cpp       # Ableton Clip Launcher + Scene + Print -> Arr
-    ├── DeviceChainView.h/.cpp   # Horizontalni lanac instrumenata i efekata + EQ FFT
-    ├── PianoRollView.h/.cpp     # Scale-locked Piano Roll + MIDI generatori
-    ├── StepSequencerView.h/.cpp # 8x16 Pattern Sequencer
-    ├── ConsoleMixerView.h/.cpp  # Studio Mixing Desk + Dim Solo + Master Bus
-    └── MainComponent.h/.cpp     # Glavni orkestrator radnog prostora
+    ├── SlugaLookAndFeel.h/.cpp     # Tamna studijska tema, potenciometri, faderi, LED mjerači
+    ├── FileDialogs.h/.cpp          # Svi studijski dijalozi za File meni (New, Export, Cleanup, Missing Assets...)
+    ├── FileMenuController.h/.cpp   # Potpuni File meni, prečaci, zasivljene stavke, Save/Don't Save/Cancel
+    ├── TransportBar.h/.cpp         # Gornja transport i kontrolna traka
+    ├── InspectorPanel.h/.cpp       # Channel Overview + Trim + Chord Assistant
+    ├── BrowserPanel.h/.cpp         # Smart Browser + VST3 skener
+    ├── ArrangementView.h/.cpp      # Overview, Markeri, Chord Track, Clipovi, Automatizacija
+    ├── SessionView.h/.cpp          # Ableton Clip Launcher + Scene + Print -> Arr
+    ├── DeviceChainView.h/.cpp      # Horizontalni lanac instrumenata i efekata + EQ FFT
+    ├── PianoRollView.h/.cpp        # Scale-locked Piano Roll + MIDI generatori
+    ├── StepSequencerView.h/.cpp    # 8x16 Pattern Sequencer
+    ├── ConsoleMixerView.h/.cpp     # Studio Mixing Desk + Dim Solo + Master Bus
+    └── MainComponent.h/.cpp        # Glavni radni prostor, Drag & Drop, dirty '*' naslov
 tests/
-└── SlugaTests.cpp               # Automatski C++ testovi za DSP, Engine, MIDI i WAV Export
+└── SlugaTests.cpp                  # 57 automatskih C++ testova za DSP, Engine i svaku stavku File menija
 ```

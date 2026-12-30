@@ -98,6 +98,47 @@ std::vector<juce::PluginDescription> PluginHost::getAvailablePlugins() const
     return out;
 }
 
+bool PluginHost::hasPluginIdentifier(const juce::String& pluginIdentifier) const
+{
+    if (pluginIdentifier.isEmpty())
+        return true;
+    const juce::ScopedLock sl(lock);
+    for (const auto& d : knownPlugins.getTypes())
+    {
+        if (d.createIdentifierString() == pluginIdentifier
+            || d.fileOrIdentifier == pluginIdentifier
+            || d.name == pluginIdentifier)
+            return true;
+    }
+    return false;
+}
+
+juce::String PluginHost::getPluginStateBase64(const juce::String& deviceId) const
+{
+    const juce::ScopedLock sl(lock);
+    auto it = instances.find(deviceId);
+    if (it == instances.end() || !it->second)
+        return {};
+    juce::MemoryBlock block;
+    it->second->getStateInformation(block);
+    return block.toBase64Encoding();
+}
+
+bool PluginHost::setPluginStateBase64(const juce::String& deviceId, const juce::String& base64State)
+{
+    if (base64State.isEmpty())
+        return false;
+    const juce::ScopedLock sl(lock);
+    auto it = instances.find(deviceId);
+    if (it == instances.end() || !it->second)
+        return false;
+    juce::MemoryBlock block;
+    if (!block.fromBase64Encoding(base64State))
+        return false;
+    it->second->setStateInformation(block.getData(), static_cast<int>(block.getSize()));
+    return true;
+}
+
 std::shared_ptr<juce::AudioPluginInstance> PluginHost::getOrCreateInstance(const juce::String& deviceId,
                                                                            const juce::String& pluginIdentifier,
                                                                            double sampleRate,
@@ -172,7 +213,7 @@ void PluginHost::openPluginEditor(const juce::String& deviceId, const juce::Stri
         return;
 
     auto* editor = it->second->hasEditor()
-        ? it->second->createEditorIfNeeded()
+        ? it->second->createEditorAndMakeActive()
         : new juce::GenericAudioProcessorEditor(*it->second);
 
     if (!editor)
