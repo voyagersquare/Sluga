@@ -78,9 +78,35 @@ bool createTestSineWav(const juce::File& file, double sampleRate, double seconds
 }
 } // namespace
 
-int main()
+namespace sluga
+{
+int runWarpTests();
+}
+
+int main(int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+
+    bool runCore = true;
+    bool runWarp = true;
+    for (int i = 1; i < argc; ++i)
+    {
+        const juce::String arg(argv[i]);
+        if (arg == "--warp")
+        {
+            runCore = false;
+            runWarp = true;
+        }
+        else if (arg == "--core")
+        {
+            runCore = true;
+            runWarp = false;
+        }
+    }
+
+    if (!runCore && runWarp)
+        return sluga::runWarpTests();
+
     std::cout << "=== Running Sluga DAW Core, DSP & File Menu Unit Tests ===\n";
 
     // =========================================================================
@@ -565,6 +591,9 @@ int main()
 
     sandbox.deleteRecursively();
 
-    std::cout << "=== Finished: " << (gFailures == 0 ? "ALL TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
-    return gFailures == 0 ? 0 : 1;
+    std::cout << "=== Finished Core/FileMenu: " << (gFailures == 0 ? "ALL TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
+    int rc = (gFailures == 0) ? 0 : 1;
+    if (runWarp)
+        rc |= sluga::runWarpTests();
+    return rc;
 }

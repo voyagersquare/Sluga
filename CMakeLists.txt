@@ -52,6 +52,15 @@ add_library(SlugaCore STATIC
     src/model/DawModel.cpp
     src/model/ProjectSerializer.h
     src/model/ProjectSerializer.cpp
+    src/warp/WarpTypes.h
+    src/warp/TempoMap.h
+    src/warp/TempoMap.cpp
+    src/warp/WarpMap.h
+    src/warp/WarpMap.cpp
+    src/warp/IStretchEngine.h
+    src/warp/IStretchEngine.cpp
+    src/warp/RePitchEngine.h
+    src/warp/RePitchEngine.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h
@@ -169,7 +178,7 @@ else()
 endif()
 
 # =============================================================================
-# Automated Engine, DSP & Theory Unit Tests
+# Automated Engine, DSP, File Menu & Warp Unit Tests
 # =============================================================================
 if(SLUGA_BUILD_TESTS)
     enable_testing()
@@ -178,6 +187,7 @@ if(SLUGA_BUILD_TESTS)
     )
     target_sources(SlugaTests PRIVATE
         tests/SlugaTests.cpp
+        tests/WarpTests.cpp
     )
     target_link_libraries(SlugaTests PRIVATE
         SlugaCore
@@ -188,5 +198,6 @@ if(SLUGA_BUILD_TESTS)
     else()
         target_compile_options(SlugaTests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
-    add_test(NAME SlugaUnitTests COMMAND SlugaTests)
+    add_test(NAME SlugaUnitTests COMMAND SlugaTests --core)
+    add_test(NAME SlugaWarpUnitTests COMMAND SlugaTests --warp)
 endif()
