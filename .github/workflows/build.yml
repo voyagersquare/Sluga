@@ -28,10 +28,23 @@ jobs:
         run: |
           git clone --depth 1 --branch 8.0.18-security https://github.com/juce-framework/JUCE.git C:\juce-cache
 
+      - name: Cache Rubber Band v4.0 checkout
+        uses: actions/cache@v4
+        id: cache-rb
+        with:
+          path: C:\rubberband-cache
+          key: rubberband-v4.0.0-win
+
+      - name: Clone Rubber Band v4.0 if not cached
+        if: steps.cache-rb.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v4.0.0 https://github.com/breakfastquay/rubberband.git C:\rubberband-cache
+
       - name: Configure CMake (MSVC x64)
         shell: pwsh
         run: |
-          cmake -S . -B build-win -A x64 -DSLUGA_JUCE_DIR=C:/juce-cache
+          cmake -S . -B build-win -A x64 -DSLUGA_JUCE_DIR=C:/juce-cache -DSLUGA_RUBBERBAND_DIR=C:/rubberband-cache
 
       - name: Build Sluga.exe & SlugaTests.exe (Release)
         shell: pwsh

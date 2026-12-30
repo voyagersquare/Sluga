@@ -1,10 +1,13 @@
 #include "warp/BeatsEngine.h"
 #include "warp/IStretchEngine.h"
 #include "warp/RePitchEngine.h"
+#include "warp/SpectralEngine.h"
 #include "warp/TempoMap.h"
 #include "warp/TransientAnalyzer.h"
 #include "warp/WarpMap.h"
 #include "warp/WarpTypes.h"
+
+#include <juce_dsp/juce_dsp.h>
 
 #include <cmath>
 #include <cstdint>
@@ -1128,6 +1131,304 @@ void runBeatsEngineTests()
     }
 }
 
+// Computes spectral energy inside [lowHz, highHz] via Goertzel/DFT probe over the middle 60% of a buffer
+double measureBandEnergy(const float* data, int numSamples, double sampleRate, double lowHz, double highHz)
+{
+    const int start = numSamples * 20 / 100;
+    const int len = std::min(8192, numSamples * 60 / 100);
+    if (len < 256)
+        return 0.0;
+
+    // Sample 16 evenly spaced frequency probes inside [lowHz, highHz]
+    constexpr int kProbes = 16;
+    double total = 0.0;
+    for (int p = 0; p < kProbes; ++p)
+    {
+        const double freq = lowHz + (highHz - lowHz) * (static_cast<double>(p) / static_cast<double>(kProbes - 1));
+        const double omega = kTwoPi * freq / sampleRate;
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < len; ++i)
+        {
+            const double win = 0.5 * (1.0 - std::cos(kTwoPi * i / static_cast<double>(len - 1)));
+            const double x = static_cast<double>(data[start + i]) * win;
+            re += x * std::cos(omega * i);
+            im -= x * std::sin(omega * i);
+        }
+        total += (re * re + im * im) / (static_cast<double>(len) * static_cast<double>(len));
+    }
+    return total;
+}
+
+void runSpectralEngineTests()
+{
+    // 1. Factory instantiation & latency profile (RT short window < HQ multi-res standard window)
+    {
+        auto cplx = createStretchEngine(WarpMode::Complex);
+        auto pro = createStretchEngine(WarpMode::ComplexPro);
+        check(cplx != nullptr && cplx->getMode() == WarpMode::Complex
+                  && pro != nullptr && pro->getMode() == WarpMode::ComplexPro,
+              "IStretchEngine factory: creates SpectralEngine for Complex and ComplexPro");
+
+        SpectralEngine rtEng(false), hqEng(false);
+        rtEng.prepare(48000.0, 512, 2, StretchQualityMode::RealTime);
+        hqEng.prepare(48000.0, 512, 2, StretchQualityMode::HighQualityOffline);
+        check(rtEng.getLatency() > 0 && hqEng.getLatency() >= rtEng.getLatency(),
+              "SpectralEngine (R3): reports positive latency with RT OptionWindowShort <= HQ multi-res latency",
+              "rtLat=" + std::to_string(rtEng.getLatency()) + " hqLat=" + std::to_string(hqEng.getLatency()));
+    }
+
+    // 2. Exact bit-identical bypass at 1.0x, 0 st, neutral envelope across 44.1-192 kHz mono & stereo
+    {
+        bool allExact = true;
+        float worstDiff = 0.0f;
+        for (bool isPro : { false, true })
+        {
+            for (double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            {
+                for (int ch : { 1, 2 })
+                {
+                    auto in = makeSineBuffer(ch, 4096, sr, 440.0);
+                    SpectralEngine eng(isPro);
+                    const auto res = renderOfflineStretch(eng, in, sr, 1.0, 0.0, 100.0f, 128.0f, StretchQualityMode::RealTime);
+                    if (!res.bypassed || res.actualSamples != in.getNumSamples())
+                        allExact = false;
+                    for (int c = 0; c < ch; ++c)
+                        for (int i = 0; i < in.getNumSamples(); ++i)
+                        {
+                            const float d = std::abs(res.buffer.getSample(c, i) - in.getSample(c, i));
+                            worstDiff = std::max(worstDiff, d);
+                            if (d != 0.0f) allExact = false;
+                        }
+                }
+            }
+        }
+        check(allExact && worstDiff == 0.0f,
+              "SpectralEngine (Complex & ComplexPro): unity 1.0x is bit-identical bypass across 44.1-192 kHz",
+              "worstDiff=" + std::to_string(worstDiff));
+    }
+
+    // 3. Exact offline duration (<= 1 sample) across full range [0.25x .. 4.0x] in RT and HQ multi-res
+    {
+        constexpr double kSr = 48000.0;
+        auto in = makeSineBuffer(2, 24000, kSr, 440.0, 0.6f);
+        bool lenOk = true;
+        int64_t worstErr = 0;
+        for (StretchQualityMode q : { StretchQualityMode::RealTime, StretchQualityMode::HighQualityOffline })
+        {
+            for (double r : { 0.25, 0.5, 0.8, 1.0, 1.25, 2.0, 4.0 })
+            {
+                SpectralEngine eng(q == StretchQualityMode::HighQualityOffline);
+                const auto res = renderOfflineStretch(eng, in, kSr, r, 0.0, 100.0f, 128.0f, q);
+                const int64_t err = std::abs(res.actualSamples - res.expectedSamples);
+                worstErr = std::max(worstErr, err);
+                if (err > 1 || !bufferAllFinite(res.buffer))
+                    lenOk = false;
+            }
+        }
+        check(lenOk && worstErr <= 1,
+              "SpectralEngine (R3): offline duration matches target ratio within <= 1 sample (0.25x to 4.0x, RT & HQ)",
+              "worstErr=" + std::to_string(worstErr));
+    }
+
+    // 4. 440 Hz sinusoid pitch stays within <= 1.0 cent after stretching (0.5x, 0.8x, 1.25x, 2.0x)
+    {
+        constexpr double kSr = 48000.0;
+        auto sine440 = makeSineBuffer(2, 48000, kSr, 440.0, 0.6f);
+        double worstCents = 0.0;
+        for (bool isPro : { false, true })
+        {
+            for (double r : { 0.5, 0.8, 1.25, 2.0 })
+            {
+                SpectralEngine eng(isPro);
+                const auto res = renderOfflineStretch(eng, sine440, kSr, r, 0.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+                const double measured = measureSineFrequencyHz(res.buffer.getReadPointer(0), res.buffer.getNumSamples(), kSr);
+                worstCents = std::max(worstCents, frequencyErrorCents(measured, 440.0));
+            }
+        }
+        check(worstCents <= 1.0,
+              "SpectralEngine (Complex & ComplexPro): 440 Hz sinusoid remains within <= 1.0 cent across 0.5x-2.0x",
+              "worstCents=" + std::to_string(worstCents));
+    }
+
+    // 5. Independent pitch shift (+3, -3, +12, -12 semitones) while preserving/stretching duration
+    {
+        constexpr double kSr = 48000.0;
+        auto sine440 = makeSineBuffer(2, 48000, kSr, 440.0, 0.6f);
+        double worstCents = 0.0;
+        bool lenOk = true;
+        for (double st : { -12.0, -3.0, 3.0, 12.0 })
+        {
+            SpectralEngine eng(false);
+            const auto res = renderOfflineStretch(eng, sine440, kSr, 1.25, st, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            const double measured = measureSineFrequencyHz(res.buffer.getReadPointer(0), res.buffer.getNumSamples(), kSr);
+            const double expectedHz = 440.0 * std::pow(2.0, st / 12.0);
+            worstCents = std::max(worstCents, frequencyErrorCents(measured, expectedHz));
+            if (std::abs(res.actualSamples - res.expectedSamples) > 1)
+                lenOk = false;
+        }
+        check(lenOk && worstCents <= 2.5,
+              "SpectralEngine (R3): independent pitch shifts (-12/-3/+3/+12 st @ 1.25x) hit target pitch & duration",
+              "worstCents=" + std::to_string(worstCents));
+    }
+
+    // 6. Complex Pro Formant preservation (0% vs 100%) & Envelope weighting on harmonic vowel signal
+    {
+        constexpr double kSr = 48000.0;
+        const int numSamples = 48000;
+        // Synthesize vowel-like rich harmonic stack (f0 = 140 Hz) shaped by two fixed vocal formants:
+        // F1 = 650 Hz (BW 140 Hz), F2 = 1750 Hz (BW 220 Hz)
+        juce::AudioBuffer<float> vowel(2, numSamples);
+        vowel.clear();
+        const double f0 = 140.0;
+        for (int h = 1; h <= 30; ++h)
+        {
+            const double fh = f0 * static_cast<double>(h);
+            const double g1 = std::exp(-0.5 * std::pow((fh - 650.0) / 140.0, 2.0));
+            const double g2 = 0.75 * std::exp(-0.5 * std::pow((fh - 1750.0) / 220.0, 2.0));
+            const double amp = 0.08 + 0.45 * g1 + 0.35 * g2;
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float v = static_cast<float>(amp * std::sin(kTwoPi * fh * static_cast<double>(i) / kSr));
+                vowel.addSample(0, i, v * 0.12f);
+                vowel.addSample(1, i, v * 0.12f);
+            }
+        }
+
+        // Transpose UP +7 semitones (~1.5x frequency):
+        // - Without formant preservation (Complex / Formants=0%), F1 shifts 650 -> ~975 Hz & F2 shifts 1750 -> ~2625 Hz.
+        // - With ComplexPro (Formants=100%), F1/F2 spectral envelope remains anchored near 650 Hz & 1750 Hz!
+        SpectralEngine shiftedEng(false);
+        SpectralEngine proPreserved(true);
+        SpectralEngine proLowEnv(true);
+        SpectralEngine proHighEnv(true);
+
+        const auto resShifted = renderOfflineStretch(shiftedEng, vowel, kSr, 1.0, 7.0, 0.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+        const auto resPro = renderOfflineStretch(proPreserved, vowel, kSr, 1.0, 7.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+        const auto resEnvDark = renderOfflineStretch(proLowEnv, vowel, kSr, 1.0, 0.0, 100.0f, 32.0f, StretchQualityMode::HighQualityOffline);
+        const auto resEnvBright = renderOfflineStretch(proHighEnv, vowel, kSr, 1.0, 0.0, 100.0f, 224.0f, StretchQualityMode::HighQualityOffline);
+
+        auto origBandRatio = [&](const juce::AudioBuffer<float>& b) {
+            const double origF = measureBandEnergy(b.getReadPointer(0), b.getNumSamples(), kSr, 500.0, 820.0)
+                               + measureBandEnergy(b.getReadPointer(0), b.getNumSamples(), kSr, 1500.0, 2000.0);
+            const double shiftF = measureBandEnergy(b.getReadPointer(0), b.getNumSamples(), kSr, 920.0, 1300.0)
+                                + measureBandEnergy(b.getReadPointer(0), b.getNumSamples(), kSr, 2350.0, 3100.0);
+            return origF / std::max(1e-12, origF + shiftF);
+        };
+
+        const double ratioShifted = origBandRatio(resShifted.buffer);
+        const double ratioPro = origBandRatio(resPro.buffer);
+
+        // Verify Envelope dark (32) vs bright (224) measurably shifts broadband FFT spectral centroid
+        auto measureCentroidHz = [&](const juce::AudioBuffer<float>& b) {
+            constexpr int kOrder = 12; // 4096-pt FFT
+            constexpr int kN = 1 << kOrder;
+            juce::dsp::FFT fft(kOrder);
+            std::vector<float> buf(static_cast<size_t>(kN) * 2, 0.0f);
+            const int start = std::max(0, (b.getNumSamples() - kN) / 2);
+            const float* src = b.getReadPointer(0);
+            for (int i = 0; i < kN && start + i < b.getNumSamples(); ++i)
+            {
+                const float w = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * i / static_cast<double>(kN - 1))));
+                buf[static_cast<size_t>(i)] = src[start + i] * w;
+            }
+            fft.performRealOnlyForwardTransform(buf.data(), true);
+            double num = 0.0, den = 0.0;
+            const double binHz = kSr / static_cast<double>(kN);
+            for (int k = 1; k <= kN / 2; ++k)
+            {
+                const double re = buf[static_cast<size_t>(k * 2)];
+                const double im = buf[static_cast<size_t>(k * 2 + 1)];
+                const double mag = std::sqrt(re * re + im * im);
+                num += (static_cast<double>(k) * binHz) * mag;
+                den += mag;
+            }
+            return (den > 1e-12) ? (num / den) : 0.0;
+        };
+
+        const double darkCentroid = measureCentroidHz(resEnvDark.buffer);
+        const double brightCentroid = measureCentroidHz(resEnvBright.buffer);
+
+        check(ratioPro > ratioShifted + 0.30 && brightCentroid > darkCentroid + 80.0,
+              "SpectralEngine (ComplexPro): preserves vocal formant envelope (+7 st) & shifts spectral centroid via Envelope",
+              "origRatioPro=" + std::to_string(ratioPro) + " origRatioShifted=" + std::to_string(ratioShifted)
+                  + " darkHz=" + std::to_string(darkCentroid) + " brightHz=" + std::to_string(brightCentroid));
+    }
+
+    // 7. Mono L == R stereo coherence AND distinct stereo L/R image preservation
+    {
+        constexpr double kSr = 48000.0;
+        auto monoStereo = makeSineBuffer(2, 24000, kSr, 440.0, 0.6f);
+        float maxLRDiff = 0.0f;
+        for (double r : { 0.5, 0.8, 1.25, 2.0 })
+        {
+            SpectralEngine eng(true);
+            const auto res = renderOfflineStretch(eng, monoStereo, kSr, r, 0.0, 100.0f, 128.0f, StretchQualityMode::HighQualityOffline);
+            const float* l = res.buffer.getReadPointer(0);
+            const float* rCh = res.buffer.getReadPointer(1);
+            for (int i = 0; i < res.buffer.getNumSamples(); ++i)
+                maxLRDiff = std::max(maxLRDiff, std::abs(l[i] - rCh[i]));
+        }
+        check(maxLRDiff <= 1e-5f,
+              "SpectralEngine (R3 OptionChannelsTogether): identical mono on L & R stays identical on output",
+              "maxLRDiff=" + std::to_string(maxLRDiff));
+
+        // Panned stereo (signal only on Left channel) preserves stereo separation cleanly
+        juce::AudioBuffer<float> pannedLeft(2, 24000);
+        pannedLeft.clear();
+        for (int i = 0; i < 24000; ++i)
+            pannedLeft.setSample(0, i, 0.6f * static_cast<float>(std::sin(kTwoPi * 330.0 * i / kSr)));
+        SpectralEngine stEng(false);
+        const auto stRes = renderOfflineStretch(stEng, pannedLeft, kSr, 1.3);
+        const double lDb = measureInteriorRmsDb(stRes.buffer.getReadPointer(0), stRes.buffer.getNumSamples());
+        const double rDb = measureInteriorRmsDb(stRes.buffer.getReadPointer(1), stRes.buffer.getNumSamples());
+        check(lDb > -12.0 && (lDb - rDb) > 30.0,
+              "SpectralEngine (R3): preserves L/R stereo separation (>30 dB isolation on hard-panned source)",
+              "lDb=" + std::to_string(lDb) + " rDb=" + std::to_string(rDb));
+    }
+
+    // 8. Edge cases: silence, very short clip (32 samples), seek & live RT ratio sweep
+    {
+        constexpr double kSr = 48000.0;
+        juce::AudioBuffer<float> silence(2, 8192);
+        silence.clear();
+        SpectralEngine eng(true);
+        const auto silRes = renderOfflineStretch(eng, silence, kSr, 1.5);
+        float maxSil = 0.0f;
+        for (int i = 0; i < silRes.buffer.getNumSamples(); ++i)
+            maxSil = std::max(maxSil, std::abs(silRes.buffer.getSample(0, i)));
+
+        auto tiny = makeSineBuffer(2, 32, kSr, 440.0, 0.5f);
+        const auto tinyRes = renderOfflineStretch(eng, tiny, kSr, 2.0);
+
+        // Live RT ratio sweep (0.75x -> 1.5x)
+        auto sweepSrc = makeSineBuffer(2, 24000, kSr, 440.0, 0.5f);
+        eng.prepare(kSr, 256, 2, StretchQualityMode::RealTime);
+        eng.seek(0);
+        std::vector<float> outL(512), outR(512);
+        float* outPtrs[2] = { outL.data(), outR.data() };
+        bool sweepFinite = true;
+        int totalSweepOut = 0;
+        int pos = 0;
+        for (int blk = 0; blk < 60 && pos + 256 <= sweepSrc.getNumSamples(); ++blk)
+        {
+            eng.setTimeRatio(0.75 + 0.75 * (static_cast<double>(blk) / 60.0));
+            const float* inPtrs[2] = { sweepSrc.getReadPointer(0) + pos, sweepSrc.getReadPointer(1) + pos };
+            int consumed = 0;
+            const int got = eng.process(inPtrs, 256, outPtrs, 512, &consumed);
+            pos += consumed;
+            totalSweepOut += got;
+            for (int i = 0; i < got; ++i)
+                if (!std::isfinite(outL[static_cast<size_t>(i)]) || !std::isfinite(outR[static_cast<size_t>(i)]))
+                    sweepFinite = false;
+        }
+
+        check(maxSil < 1e-6f && bufferAllFinite(tinyRes.buffer)
+                  && std::abs(tinyRes.actualSamples - tinyRes.expectedSamples) <= 1
+                  && sweepFinite && totalSweepOut > 0,
+              "SpectralEngine (R3): handles silence, 32-sample tiny clip, seek & live RT ratio sweep cleanly");
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -1135,12 +1436,13 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2 & 3) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3 & 4) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
     runTransientAnalyzerTests();
     runBeatsEngineTests();
+    runSpectralEngineTests();
     std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }

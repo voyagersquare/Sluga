@@ -7,7 +7,8 @@
 param(
     [string]$Config = "Release",
     [string]$BuildDir = "build-win",
-    [string]$JuceDir = ""
+    [string]$JuceDir = "",
+    [string]$RubberBandDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,9 @@ try {
     $cmakeArgs = @("-S", ".", "-B", $BuildDir, "-A", "x64")
     if ($JuceDir -ne "") {
         $cmakeArgs += "-DSLUGA_JUCE_DIR=$JuceDir"
+    }
+    if ($RubberBandDir -ne "") {
+        $cmakeArgs += "-DSLUGA_RUBBERBAND_DIR=$RubberBandDir"
     }
 
     Write-Host "[1/3] Configuring CMake..." -ForegroundColor Yellow

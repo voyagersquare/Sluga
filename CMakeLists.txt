@@ -11,12 +11,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(SLUGA_BUILD_TESTS "Build Sluga core DSP and engine unit tests" ON)
 set(SLUGA_JUCE_DIR "" CACHE PATH "Optional local path to an existing JUCE 8 checkout")
+set(SLUGA_RUBBERBAND_DIR "" CACHE PATH "Optional local path to an existing Rubber Band v4.0 checkout")
+
+include(FetchContent)
 
 if(SLUGA_JUCE_DIR AND EXISTS "${SLUGA_JUCE_DIR}/CMakeLists.txt")
     message(STATUS "Using local JUCE from: ${SLUGA_JUCE_DIR}")
     add_subdirectory("${SLUGA_JUCE_DIR}" "${CMAKE_BINARY_DIR}/juce_build" EXCLUDE_FROM_ALL)
 else()
-    include(FetchContent)
     FetchContent_Declare(
         JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -24,6 +26,38 @@ else()
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(JUCE)
+endif()
+
+if(SLUGA_RUBBERBAND_DIR AND EXISTS "${SLUGA_RUBBERBAND_DIR}/single/RubberBandSingle.cpp")
+    message(STATUS "Using local Rubber Band from: ${SLUGA_RUBBERBAND_DIR}")
+    set(SLUGA_RB_ROOT "${SLUGA_RUBBERBAND_DIR}")
+else()
+    FetchContent_Declare(
+        RubberBand
+        GIT_REPOSITORY https://github.com/breakfastquay/rubberband.git
+        GIT_TAG        v4.0.0
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(RubberBand)
+    set(SLUGA_RB_ROOT "${rubberband_SOURCE_DIR}")
+endif()
+
+# Rubber Band Library R3 v4.0 (GPLv2+ compatible with Sluga's GPLv3/AGPLv3 license)
+add_library(SlugaRubberBand STATIC
+    "${SLUGA_RB_ROOT}/single/RubberBandSingle.cpp"
+)
+target_include_directories(SlugaRubberBand PUBLIC
+    "${SLUGA_RB_ROOT}"
+)
+target_compile_definitions(SlugaRubberBand PRIVATE
+    NOMINMAX
+    _USE_MATH_DEFINES
+    _CRT_SECURE_NO_WARNINGS
+)
+if(MSVC)
+    target_compile_options(SlugaRubberBand PRIVATE /MP /W0 /utf-8)
+else()
+    target_compile_options(SlugaRubberBand PRIVATE -w)
 endif()
 
 # Shared compile definitions across core, app, and tests
@@ -65,6 +99,8 @@ add_library(SlugaCore STATIC
     src/warp/TransientAnalyzer.cpp
     src/warp/BeatsEngine.h
     src/warp/BeatsEngine.cpp
+    src/warp/SpectralEngine.h
+    src/warp/SpectralEngine.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h
@@ -108,6 +144,10 @@ target_link_libraries(SlugaCore PUBLIC
     juce::juce_graphics
     juce::juce_gui_basics
     juce::juce_gui_extra
+)
+
+target_link_libraries(SlugaCore PRIVATE
+    SlugaRubberBand
 )
 
 if(MSVC)

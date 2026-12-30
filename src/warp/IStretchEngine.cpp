@@ -1,6 +1,7 @@
 #include "warp/IStretchEngine.h"
 #include "warp/BeatsEngine.h"
 #include "warp/RePitchEngine.h"
+#include "warp/SpectralEngine.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,15 +110,16 @@ std::unique_ptr<IStretchEngine> createStretchEngine(WarpMode mode)
             return std::make_unique<BeatsEngine>();
         case WarpMode::RePitch:
             return std::make_unique<RePitchEngine>();
-        // Remaining modes (Complex/ComplexPro via Rubber Band R3, Tones, Texture)
-        // are registered in Phases 4 and 5; fallback cleanly to RePitch until then.
+        case WarpMode::Complex:
+            return std::make_unique<SpectralEngine>(false);
+        case WarpMode::ComplexPro:
+            return std::make_unique<SpectralEngine>(true);
+        // Remaining modes (Tones, Texture) are registered in Phase 5; Auto resolves via TransientAnalyzer.
         case WarpMode::Tones:
         case WarpMode::Texture:
-        case WarpMode::Complex:
-        case WarpMode::ComplexPro:
         case WarpMode::Auto:
         default:
-            return std::make_unique<RePitchEngine>();
+            return std::make_unique<SpectralEngine>(false);
     }
 }
 
