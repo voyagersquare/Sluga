@@ -205,9 +205,9 @@ void TransportBar::resized()
     area.removeFromRight(8);
 
     // Center Transport & LCD Timecode
-    const int transportW = 28 + 52 + 52 + 46 + 52 + 18 + 104;
+    const int transportW = 38 + 52 + 52 + 46 + 52 + 18 + 100;
     auto center = area.withSizeKeepingCentre(std::min(area.getWidth(), transportW), h);
-    rtzBtn.setBounds(center.removeFromLeft(28));
+    rtzBtn.setBounds(center.removeFromLeft(38));
     center.removeFromLeft(2);
     playBtn.setBounds(center.removeFromLeft(52));
     center.removeFromLeft(2);

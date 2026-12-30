@@ -103,6 +103,14 @@ public:
             content->forceUiRefresh();
             saveComponentPng(*content, outDir.getChildFile("preview_drums_sequencer.png"));
 
+            // 5. Scrolled Arrangement regression check (scrollBeats = 7.5)
+            content->selectTrack(2);
+            content->setMainViewMode(sluga::MainViewMode::Arrangement);
+            content->setBottomTab(sluga::BottomTab::DeviceChain);
+            content->getArrangementView().setScrollBeats(7.5);
+            content->forceUiRefresh();
+            saveComponentPng(*content, outDir.getChildFile("preview_scrolled_arrangement.png"));
+
             engine.stop();
             quit();
             return;

@@ -53,6 +53,7 @@ public:
     void forceUiRefresh();
 
     AudioEngine& getAudioEngine() { return audioEngine; }
+    ArrangementView& getArrangementView() { return arrangementView; }
 
 private:
     void showFileMenu();

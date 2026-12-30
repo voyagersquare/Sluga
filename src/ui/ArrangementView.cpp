@@ -115,6 +115,17 @@ void ArrangementView::resized()
     snapBox.setBounds(92, kTopFixedHeight - 24, kHeaderWidth - 98, 20);
 }
 
+double ArrangementView::getOverviewTotalBeats() const
+{
+    const int timelineW = std::max(1, getWidth() - kHeaderWidth);
+    const double visBeats = static_cast<double>(timelineW) / pixelsPerBeat;
+    double maxClipEnd = std::max(32.0, cachedProject.loopEndBeat + 8.0);
+    for (const auto& tr : cachedProject.tracks)
+        for (const auto& c : tr.arrangementClips)
+            maxClipEnd = std::max(maxClipEnd, c.startBeat + c.lengthBeats + 8.0);
+    return std::max({ 64.0, maxClipEnd, scrollBeats + visBeats + 4.0 });
+}
+
 void ArrangementView::paint(juce::Graphics& g)
 {
     g.fillAll(theme::bgDarkest);
@@ -122,7 +133,7 @@ void ArrangementView::paint(juce::Graphics& g)
     const int w = getWidth();
     const int h = getHeight();
     const int timelineW = std::max(1, w - kHeaderWidth);
-    const double totalSongBeats = std::max(32.0, cachedProject.loopEndBeat + 8.0);
+    const double totalSongBeats = getOverviewTotalBeats();
 
     // -------------------------------------------------------------------------
     // Top-Left Corner Header Panel
@@ -142,6 +153,8 @@ void ArrangementView::paint(juce::Graphics& g)
         auto ov = juce::Rectangle<int>(kHeaderWidth, 0, timelineW, kOverviewHeight);
         g.setColour(theme::bgPanel.darker(0.25f));
         g.fillRect(ov);
+        g.saveState();
+        g.reduceClipRegion(ov);
 
         const int numT = std::max(1, static_cast<int>(cachedProject.tracks.size()));
         const float laneH = static_cast<float>(ov.getHeight() - 4) / static_cast<float>(numT);
@@ -160,11 +173,13 @@ void ArrangementView::paint(juce::Graphics& g)
         // Visible viewport box
         const double visBeats = static_cast<double>(timelineW) / pixelsPerBeat;
         const float vx0 = static_cast<float>(ov.getX()) + static_cast<float>(scrollBeats / totalSongBeats) * timelineW;
-        const float vw = std::min(static_cast<float>(timelineW), static_cast<float>(visBeats / totalSongBeats) * timelineW);
+        const float maxW = std::max(8.0f, static_cast<float>(ov.getRight()) - vx0);
+        const float vw = std::clamp(static_cast<float>(visBeats / totalSongBeats) * timelineW, 12.0f, maxW);
         g.setColour(theme::accentCyan.withAlpha(0.18f));
         g.fillRect(vx0, 1.0f, vw, static_cast<float>(kOverviewHeight - 2));
         g.setColour(theme::accentCyan.withAlpha(0.75f));
         g.drawRect(vx0, 1.0f, vw, static_cast<float>(kOverviewHeight - 2), 1.0f);
+        g.restoreState();
     }
 
     // -------------------------------------------------------------------------
@@ -322,7 +337,10 @@ void ArrangementView::paint(juce::Graphics& g)
         SlugaLookAndFeel::drawStereoMeter(g, juce::Rectangle<float>(static_cast<float>(kHeaderWidth - 16), static_cast<float>(rowY + 6), 10.0f, static_cast<float>(kTrackHeight - 12)),
                                           ms.peakL, ms.peakR, ms.rmsL, ms.rmsR, true);
 
-        // --- Timeline Grid Row ---
+        // --- Timeline Grid Row & Clips (STRICTLY clipped right of Track Header!) ---
+        g.saveState();
+        g.reduceClipRegion(kHeaderWidth, rowY, timelineW, totalH);
+
         auto lane = juce::Rectangle<int>(kHeaderWidth, rowY, timelineW, kTrackHeight);
         g.setColour((ti % 2 == 0) ? theme::bgDarkest : theme::bgDarkest.brighter(0.03f));
         g.fillRect(lane);
@@ -352,18 +370,19 @@ void ArrangementView::paint(juce::Graphics& g)
         {
             const int x0 = beatToX(clip.startBeat);
             const int x1 = beatToX(clip.startBeat + clip.lengthBeats);
-            if (x1 < kHeaderWidth || x0 > w)
+            if (x1 <= kHeaderWidth || x0 >= w)
                 continue;
 
-            auto cr = juce::Rectangle<int>(std::max(kHeaderWidth, x0), rowY + 4,
-                                           std::max(8, x1 - std::max(kHeaderWidth, x0)), kTrackHeight - 8);
+            const int visX0 = std::max(kHeaderWidth, x0);
+            const int visX1 = std::min(w, x1);
+            auto cr = juce::Rectangle<int>(visX0, rowY + 4, std::max(4, visX1 - visX0), kTrackHeight - 8);
             const auto col = clip.muted ? theme::textMuted : clip.colour;
 
             // Clip body
             g.setColour(col.withAlpha(0.24f));
             g.fillRoundedRectangle(cr.toFloat(), 4.0f);
 
-            // Clip title header strip
+            // Clip title header strip (sticky inside visible portion of clip)
             auto chdr = cr.withHeight(17);
             g.setColour(col.withAlpha(0.85f));
             g.fillRoundedRectangle(chdr.toFloat(), 3.0f);
@@ -371,49 +390,61 @@ void ArrangementView::paint(juce::Graphics& g)
             g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
             g.drawText(clip.name, chdr.reduced(5, 0), juce::Justification::centredLeft, true);
 
-            // Content preview: Audio Waveform OR Mini MIDI Notes
+            // Content preview strictly clipped inside visible clip body!
             auto body = cr.withTrimmedTop(18).reduced(2, 2);
-            if (clip.type == ClipType::Audio && !clip.audio.waveformPeaks.empty())
+            if (body.getWidth() > 2 && body.getHeight() > 2)
             {
-                g.setColour(col.brighter(0.35f));
-                const auto& peaks = clip.audio.waveformPeaks;
-                const float cy = static_cast<float>(body.getCentreY());
-                const float halfH = static_cast<float>(body.getHeight()) * 0.48f;
-                for (int px = 0; px < body.getWidth(); ++px)
-                {
-                    const size_t idx = static_cast<size_t>((static_cast<float>(px) / std::max(1, body.getWidth())) * peaks.size());
-                    const float p = peaks[std::min(idx, peaks.size() - 1)];
-                    const float barH = std::max(1.0f, p * halfH);
-                    g.drawVerticalLine(body.getX() + px, cy - barH, cy + barH);
-                }
-            }
-            else if (clip.type == ClipType::Midi && !clip.notes.empty())
-            {
-                int minP = 127, maxP = 0;
-                for (const auto& n : clip.notes)
-                {
-                    minP = std::min(minP, n.pitch);
-                    maxP = std::max(maxP, n.pitch);
-                }
-                const int spanP = std::max(12, maxP - minP + 2);
-                const double loopL = clip.looping ? std::max(0.5, clip.loopLengthBeats) : std::max(0.5, clip.lengthBeats);
-                const int reps = clip.looping ? static_cast<int>(std::ceil(clip.lengthBeats / loopL)) : 1;
+                g.saveState();
+                g.reduceClipRegion(body);
 
-                g.setColour(col.brighter(0.45f));
-                for (int rep = 0; rep < reps; ++rep)
+                if (clip.type == ClipType::Audio && !clip.audio.waveformPeaks.empty())
                 {
-                    for (const auto& n : clip.notes)
+                    g.setColour(col.brighter(0.35f));
+                    const auto& peaks = clip.audio.waveformPeaks;
+                    const float cy = static_cast<float>(body.getCentreY());
+                    const float halfH = static_cast<float>(body.getHeight()) * 0.48f;
+                    const int fullW = std::max(1, x1 - x0);
+                    for (int px = body.getX(); px < body.getRight(); ++px)
                     {
-                        const double ns = clip.startBeat + rep * loopL + n.startBeat;
-                        const double ne = std::min(clip.startBeat + clip.lengthBeats, ns + n.lengthBeats);
-                        if (ns >= clip.startBeat + clip.lengthBeats) continue;
-                        const int nx0 = beatToX(ns);
-                        const int nx1 = std::max(nx0 + 2, beatToX(ne));
-                        const float normY = 1.0f - static_cast<float>(n.pitch - minP) / static_cast<float>(spanP);
-                        const float ny = static_cast<float>(body.getY()) + normY * static_cast<float>(body.getHeight() - 4);
-                        g.fillRect(static_cast<float>(nx0), ny, static_cast<float>(nx1 - nx0), 3.0f);
+                        const float norm = static_cast<float>(px - x0) / static_cast<float>(fullW);
+                        if (norm < 0.0f || norm > 1.0f) continue;
+                        const size_t idx = static_cast<size_t>(norm * static_cast<float>(peaks.size()));
+                        const float p = peaks[std::min(idx, peaks.size() - 1)];
+                        const float barH = std::max(1.0f, p * halfH);
+                        g.drawVerticalLine(px, cy - barH, cy + barH);
                     }
                 }
+                else if (clip.type == ClipType::Midi && !clip.notes.empty())
+                {
+                    int minP = 127, maxP = 0;
+                    for (const auto& n : clip.notes)
+                    {
+                        minP = std::min(minP, n.pitch);
+                        maxP = std::max(maxP, n.pitch);
+                    }
+                    const int spanP = std::max(12, maxP - minP + 2);
+                    const double loopL = clip.looping ? std::max(0.5, clip.loopLengthBeats) : std::max(0.5, clip.lengthBeats);
+                    const int reps = clip.looping ? static_cast<int>(std::ceil(clip.lengthBeats / loopL)) : 1;
+
+                    g.setColour(col.brighter(0.45f));
+                    for (int rep = 0; rep < reps; ++rep)
+                    {
+                        for (const auto& n : clip.notes)
+                        {
+                            const double ns = clip.startBeat + rep * loopL + n.startBeat;
+                            const double ne = std::min(clip.startBeat + clip.lengthBeats, ns + n.lengthBeats);
+                            if (ns >= clip.startBeat + clip.lengthBeats) continue;
+                            const int nx0 = beatToX(ns);
+                            const int nx1 = std::max(nx0 + 2, beatToX(ne));
+                            if (nx1 < body.getX() || nx0 > body.getRight()) continue;
+                            const float normY = 1.0f - static_cast<float>(n.pitch - minP) / static_cast<float>(spanP);
+                            const float ny = static_cast<float>(body.getY()) + normY * static_cast<float>(body.getHeight() - 4);
+                            g.fillRect(static_cast<float>(nx0), ny, static_cast<float>(nx1 - nx0), 3.0f);
+                        }
+                    }
+                }
+
+                g.restoreState();
             }
 
             // Border
@@ -427,10 +458,6 @@ void ArrangementView::paint(juce::Graphics& g)
             auto autoRect = juce::Rectangle<int>(kHeaderWidth, rowY + kTrackHeight, timelineW, kAutoLaneHeight);
             g.setColour(theme::bgPanel.darker(0.32f));
             g.fillRect(autoRect);
-
-            g.setColour(theme::accentAmber.withAlpha(0.75f));
-            g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-            g.drawText("VOL AUTO", 12, rowY + kTrackHeight + 4, kHeaderWidth - 24, 14, juce::Justification::centredLeft, false);
 
             const auto& pts = track.volumeAutomation.points;
             if (!pts.empty())
@@ -454,6 +481,15 @@ void ArrangementView::paint(juce::Graphics& g)
                     g.fillEllipse(px - 3.5f, py - 3.5f, 7.0f, 7.0f);
                 }
             }
+        }
+
+        g.restoreState();
+
+        if (track.showAutomation)
+        {
+            g.setColour(theme::accentAmber.withAlpha(0.75f));
+            g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+            g.drawText("VOL AUTO", 12, rowY + kTrackHeight + 4, kHeaderWidth - 24, 14, juce::Justification::centredLeft, false);
         }
 
         // Track bottom border
@@ -487,9 +523,19 @@ void ArrangementView::mouseDown(const juce::MouseEvent& e)
 {
     dragMode = DragMode::None;
 
-    // 1. Overview or Ruler click -> seek playhead or drag loop locators
+    // 1. Overview bar -> horizontal scroll scrub; Ruler/Markers/Chords -> seek playhead or drag loop locators
     if (e.x >= kHeaderWidth && e.y < kTopFixedHeight)
     {
+        if (e.y < kOverviewHeight)
+        {
+            dragMode = DragMode::ScrubOverview;
+            const int timelineW = std::max(1, getWidth() - kHeaderWidth);
+            const double norm = std::clamp(static_cast<double>(e.x - kHeaderWidth) / static_cast<double>(timelineW), 0.0, 1.0);
+            const double visBeats = static_cast<double>(timelineW) / pixelsPerBeat;
+            scrollBeats = std::max(0.0, norm * getOverviewTotalBeats() - visBeats * 0.25);
+            repaint();
+            return;
+        }
         if (e.y >= kTopFixedHeight - kRulerHeight)
         {
             const int lx0 = beatToX(cachedProject.loopStartBeat);
@@ -589,7 +635,15 @@ void ArrangementView::mouseDown(const juce::MouseEvent& e)
 
 void ArrangementView::mouseDrag(const juce::MouseEvent& e)
 {
-    if (dragMode == DragMode::SeekPlayhead)
+    if (dragMode == DragMode::ScrubOverview)
+    {
+        const int timelineW = std::max(1, getWidth() - kHeaderWidth);
+        const double norm = std::clamp(static_cast<double>(e.x - kHeaderWidth) / static_cast<double>(timelineW), 0.0, 1.0);
+        const double visBeats = static_cast<double>(timelineW) / pixelsPerBeat;
+        scrollBeats = std::max(0.0, norm * getOverviewTotalBeats() - visBeats * 0.25);
+        repaint();
+    }
+    else if (dragMode == DragMode::SeekPlayhead)
     {
         audioEngine.setPlayheadBeat(snapBeat(xToBeat(e.x)));
         repaint();

@@ -36,6 +36,7 @@ public:
     void filesDropped(const juce::StringArray& files, int x, int y) override;
 
     void syncFromEngine(const Project& project, const EngineTelemetry& tel, int selectedTrackIdx);
+    void setScrollBeats(double beats) { scrollBeats = std::max(0.0, beats); repaint(); }
 
     std::function<void(int)> onTrackSelected;
     std::function<void(ClipSelection)> onClipOpenedForEdit;
@@ -59,6 +60,7 @@ private:
     int getTrackTotalHeight(int trackIndex) const;
     int hitTestTrack(int y, bool* outInAutoLane = nullptr) const;
     int hitTestClip(int trackIndex, int x) const;
+    double getOverviewTotalBeats() const;
 
     void showClipContextMenu(int trackIndex, int clipIndex, juce::Point<int> pos);
     void showAddTrackMenu(juce::Point<int> pos);
@@ -73,7 +75,7 @@ private:
     int scrollY = 0;
     double gridSnapBeats = 0.5;
 
-    enum class DragMode { None, SeekPlayhead, MoveClip, ResizeClip, LoopStart, LoopEnd, DrawAutomation };
+    enum class DragMode { None, ScrubOverview, SeekPlayhead, MoveClip, ResizeClip, LoopStart, LoopEnd, DrawAutomation };
     DragMode dragMode = DragMode::None;
     int dragTrackIdx = -1;
     int dragClipIdx = -1;

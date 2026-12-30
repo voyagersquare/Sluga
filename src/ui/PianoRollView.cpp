@@ -247,9 +247,11 @@ void PianoRollView::paint(juce::Graphics& g)
         g.drawVerticalLine(gx, static_cast<float>(kToolbarHeight), static_cast<float>(gridBottom));
     }
 
-    // Draw MIDI Notes
+    // Draw MIDI Notes (strictly clipped right of piano keyboard)
     if (clip)
     {
+        g.saveState();
+        g.reduceClipRegion(kKeyboardWidth, kToolbarHeight, std::max(1, getWidth() - kKeyboardWidth), gridH);
         for (const auto& n : clip->notes)
         {
             const int x0 = beatToX(n.startBeat);
@@ -273,6 +275,7 @@ void PianoRollView::paint(juce::Graphics& g)
             g.setColour(theme::accentAmber);
             g.fillRect(phX, kToolbarHeight, 2, gridH);
         }
+        g.restoreState();
     }
 
     g.restoreState();
@@ -289,6 +292,8 @@ void PianoRollView::paint(juce::Graphics& g)
 
     if (clip)
     {
+        g.saveState();
+        g.reduceClipRegion(kKeyboardWidth, gridBottom, std::max(1, getWidth() - kKeyboardWidth), kVelocityHeight);
         for (const auto& n : clip->notes)
         {
             const int x = beatToX(n.startBeat) + 4;
@@ -298,6 +303,7 @@ void PianoRollView::paint(juce::Graphics& g)
             g.setColour(theme::textPrimary);
             g.fillEllipse(static_cast<float>(x - 1), static_cast<float>(getHeight() - 7 - barH), 6.0f, 6.0f);
         }
+        g.restoreState();
     }
 }
 
