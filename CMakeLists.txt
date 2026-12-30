@@ -84,7 +84,7 @@ target_link_libraries(SlugaCore PUBLIC
 )
 
 if(MSVC)
-    target_compile_options(SlugaCore PRIVATE /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
+    target_compile_options(SlugaCore PRIVATE /MP /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
 else()
     target_compile_options(SlugaCore PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -145,7 +145,7 @@ target_link_libraries(Sluga PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(Sluga PRIVATE /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
+    target_compile_options(Sluga PRIVATE /MP /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
 else()
     target_compile_options(Sluga PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
@@ -166,7 +166,7 @@ if(SLUGA_BUILD_TESTS)
         juce::juce_recommended_config_flags
     )
     if(MSVC)
-        target_compile_options(SlugaTests PRIVATE /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
+        target_compile_options(SlugaTests PRIVATE /MP /W4 /permissive- /utf-8 /wd4100 /wd4244 /wd4324 /wd4458)
     else()
         target_compile_options(SlugaTests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
