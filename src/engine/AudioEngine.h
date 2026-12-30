@@ -5,6 +5,7 @@
 #include "engine/PluginHost.h"
 #include "model/DawModel.h"
 #include "warp/ClipWarpPlayer.h"
+#include "warp/StretchCache.h"
 #include "warp/TempoMap.h"
 
 #include <juce_audio_devices/juce_audio_devices.h>
@@ -16,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace sluga
@@ -38,6 +40,8 @@ struct EngineTelemetry
     double sampleRate = 48000.0;
     int bufferSize = 512;
     int warpLatencySamples = 0;
+    int hqCacheActiveCount = 0;
+    int hqCachePendingJobs = 0;
     float cpuLoad = 0.0f;
     MeterSnapshot masterMeter;
     float limiterGrDb = 0.0f;
@@ -52,16 +56,28 @@ public:
     static constexpr int kFftOrder = 9; // 512 points
     static constexpr int kFftSize = 1 << kFftOrder;
 
-    AudioEngine();
+    explicit AudioEngine(bool enableStretchCache = true);
     ~AudioEngine() override;
 
     // Audio hardware initialization (safe to skip in headless tests)
     juce::String initializeAudioDevice();
     void shutdownAudioDevice();
-    void prepareOffline(double sampleRate, int blockSize);
+    void prepareOffline(double sampleRate,
+                        int blockSize,
+                        StretchQualityMode quality = StretchQualityMode::RealTime);
 
     juce::AudioDeviceManager& getDeviceManager() { return deviceManager; }
     PluginHost& getPluginHost() { return pluginHost; }
+
+    // Background HQ StretchCache management
+    StretchCache& getStretchCache() noexcept { return stretchCache; }
+    const StretchCache& getStretchCache() const noexcept { return stretchCache; }
+    void setStretchCacheEnabled(bool enabled);
+    void setStretchCacheDirectory(const juce::File& dir);
+    void setStretchCacheMaxSizeMb(int maxMb);
+    void clearStretchCache();
+    bool isClipUsingHqCache(int trackIndex, bool isSession, int clipIndex) const;
+    StretchQualityMode getCurrentWarpQuality() const noexcept { return currentWarpQuality; }
 
     // Thread-safe project access & mutations
     Project getProjectCopy() const;
@@ -188,6 +204,15 @@ private:
 
     void ensureRuntimeCount(size_t count);
     void rebuildTempoMapFromProject();
+    ClipWarpConfig makeClipWarpConfig(const Clip& clip,
+                                      const Track& track,
+                                      StretchQualityMode quality,
+                                      uint64_t& outCombinedHash) const;
+    void scheduleStretchCacheForSlot(size_t trackIndex,
+                                     bool isSession,
+                                     int slotIndex,
+                                     const juce::String& clipId,
+                                     const ClipWarpConfig& cfg);
     void syncWarpPlayersFromProject(StretchQualityMode quality = StretchQualityMode::RealTime);
     void drainLiveMidiQueue();
     void renderMetronome(juce::AudioBuffer<float>& masterBuf, double blockStartBeat, double blockEndBeat,
@@ -205,6 +230,8 @@ private:
     ProjectHistory history;
 
     std::vector<std::unique_ptr<TrackRuntime>> runtimes;
+    std::shared_ptr<std::atomic<bool>> stretchCacheAlive { std::make_shared<std::atomic<bool>>(true) };
+    StretchCache stretchCache;
     StudioVerb returnAVerb;
     StereoDelay returnBDelay;
     MasterLimiter masterLimiter;
@@ -237,6 +264,7 @@ private:
     std::atomic<bool> playingAtomic { false };
     std::atomic<bool> recordingAtomic { false };
     std::atomic<double> playheadBeatAtomic { 0.0 };
+    std::atomic<bool> transportAnchorResetAtomic { true };
     std::atomic<double> scrubBeatAtomic { 0.0 };
     std::atomic<int> scrubRemainingSamplesAtomic { 0 };
     std::atomic<int> scrubTotalSamplesAtomic { 2160 };
@@ -246,6 +274,11 @@ private:
     std::atomic<uint64_t> savedRevisionAtomic { 0 };
     std::atomic<float> masterPeakL { 0.0f }, masterPeakR { 0.0f }, masterRmsL { 0.0f }, masterRmsR { 0.0f };
     std::atomic<float> cpuLoadAtomic { 0.0f };
+
+    // Audio-thread drift-free sample-counted transport anchor
+    bool transportAnchorValid = false;
+    double transportAnchorSec = 0.0;
+    int64_t transportElapsedSamples = 0;
 
     double currentSampleRate = 48000.0;
     int currentBlockSize = 512;

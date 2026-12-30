@@ -246,18 +246,12 @@ bool ExportService::renderSinglePass(const Project& projectSnapshot,
                                      juce::String& errorOut)
 {
     const double sr = std::clamp(opts.sampleRate, 44100.0, 192000.0);
-    const double bpm = std::clamp(projectSnapshot.bpm, 20.0, 300.0);
     const double startB = std::max(0.0, opts.startBeat);
     const double endB = std::max(startB + 0.5, opts.endBeat);
-    const double mainSec = ((endB - startB) * 60.0) / bpm;
     const double tailSec = std::clamp(opts.tailSeconds, 0.0, 15.0);
 
-    const int mainSamples = std::max(512, static_cast<int>(std::ceil(mainSec * sr)));
-    const int tailSamples = static_cast<int>(std::ceil(tailSec * sr));
-    const int totalSamples = mainSamples + tailSamples;
-
-    // Isolated offline AudioEngine — never touches live playback or real-time audio thread!
-    AudioEngine offlineEngine;
+    // Isolated offline AudioEngine (background StretchCache disabled; always renders direct HQ offline!)
+    AudioEngine offlineEngine(false);
     Project isolated = projectSnapshot;
     isolated.loopEnabled = false;
     isolated.metronomeEnabled = false;
@@ -267,9 +261,16 @@ bool ExportService::renderSinglePass(const Project& projectSnapshot,
         tr.queuedSessionSlot = -1;
     }
     offlineEngine.setProject(isolated, false, true);
-    offlineEngine.prepareOffline(sr, 512);
+    offlineEngine.prepareOffline(sr, 512, StretchQualityMode::HighQualityOffline);
     offlineEngine.setPlayheadBeat(startB);
     offlineEngine.play();
+
+    // Exact export duration via TempoMap (supports stepped & ramped tempo automation)
+    const TempoMap exportTempoMap = offlineEngine.getTempoMapCopy();
+    const double mainSec = std::max(0.01, exportTempoMap.beatToSeconds(endB) - exportTempoMap.beatToSeconds(startB));
+    const int mainSamples = std::max(512, static_cast<int>(std::llround(mainSec * sr)));
+    const int tailSamples = static_cast<int>(std::ceil(tailSec * sr));
+    const int totalSamples = mainSamples + tailSamples;
 
     juce::AudioBuffer<float> stereoOut(2, totalSamples);
     stereoOut.clear();

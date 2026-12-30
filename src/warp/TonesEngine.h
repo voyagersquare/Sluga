@@ -122,6 +122,7 @@ private:
     int baseLatencySamples = 1440;
     std::vector<std::vector<float>> olaBuffer; // [ch][maxHalfGrainSamples]
     std::vector<float> prevOverlapTemplate;    // [maxHalfGrainSamples] unwindowed mono reference
+    mutable std::vector<float> wsolaSearchLinear; // Preallocated linear slice for SIMD WSOLA NCC
     int prevHalfGrainLen = 720;
     bool firstGrainPending = true;
 
@@ -146,6 +147,7 @@ private:
     double lastDetectedPeriodSamples = 0.0;
     double lastDetectedPitchHz = 0.0;
     bool lastFrameVoiced = false;
+    int yinGrainCounter = 0;
 
     // Drift-free anchored virtual analysis cursor
     double virtualAnalysisPos = 0.0;

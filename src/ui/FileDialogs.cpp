@@ -1172,8 +1172,8 @@ private:
 class PreferencesContent : public juce::Component
 {
 public:
-    PreferencesContent(PreferencesManager& pm, std::function<void()> onSavedCb)
-        : prefsManager(pm), onSaved(std::move(onSavedCb))
+    PreferencesContent(PreferencesManager& pm, std::function<void()> onSavedCb, StretchCache* cachePtr)
+        : prefsManager(pm), onSaved(std::move(onSavedCb)), stretchCache(cachePtr)
     {
         const auto p = pm.get();
         autoSaveToggle.setButtonText("Omoguci automatsko spremanje (Auto-Save u mapu Backups/)");
@@ -1196,6 +1196,25 @@ public:
 
         styleLabel(bitLbl, "Zadani Bit Depth:");
         populateBitDepthBox(bitBox, p.defaultBitDepth);
+
+        styleLabel(cacheLbl, "Warp HQ Cache (MB):");
+        cacheMaxSlider.setSliderStyle(juce::Slider::LinearHorizontal);
+        cacheMaxSlider.setRange(32.0, 8192.0, 32.0);
+        cacheMaxSlider.setValue(p.stretchCacheMaxSizeMb, juce::dontSendNotification);
+        cacheMaxSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 64, 22);
+
+        clearCacheBtn.setButtonText("Ocisti Cache");
+        clearCacheBtn.onClick = [this] {
+            if (stretchCache != nullptr)
+            {
+                stretchCache->clearAll();
+                refreshCacheUsageLabel();
+            }
+        };
+        clearCacheBtn.setEnabled(stretchCache != nullptr);
+        cacheUsageLbl.setColour(juce::Label::textColourId, theme::textMuted);
+        cacheUsageLbl.setFont(juce::Font(juce::FontOptions(11.0f)));
+        refreshCacheUsageLabel();
 
         styleLabel(rootLbl, "Mapa projekata:");
         rootEd.setText(p.defaultProjectsRoot);
@@ -1222,6 +1241,7 @@ public:
             next.maxBackupCount = static_cast<int>(maxBackupsSlider.getValue());
             next.defaultSampleRate = selectedSampleRateFromBox(srBox);
             next.defaultBitDepth = selectedBitDepthFromBox(bitBox);
+            next.stretchCacheMaxSizeMb = static_cast<int>(cacheMaxSlider.getValue());
             next.defaultProjectsRoot = rootEd.getText().trim();
             next.ffmpegExecutablePath = ffEd.getText().trim();
 
@@ -1231,6 +1251,8 @@ public:
                 FileDialogs::showError("Greska pri spremanju postavki", err);
                 return;
             }
+            if (stretchCache != nullptr)
+                stretchCache->setMaxDiskSizeMb(next.stretchCacheMaxSizeMb);
             auto f = onSaved;
             closeParentDialog(this);
             if (f) f();
@@ -1240,10 +1262,12 @@ public:
 
         for (auto* c : std::initializer_list<juce::Component*> {
                  &autoSaveToggle, &intLbl, &intervalSlider, &maxLbl, &maxBackupsSlider,
-                 &srLbl, &srBox, &bitLbl, &bitBox, &rootLbl, &rootEd, &browseRootBtn,
+                 &srLbl, &srBox, &bitLbl, &bitBox,
+                 &cacheLbl, &cacheMaxSlider, &clearCacheBtn, &cacheUsageLbl,
+                 &rootLbl, &rootEd, &browseRootBtn,
                  &ffLbl, &ffEd, &saveBtn, &cancelBtn })
             addAndMakeVisible(*c);
-        setSize(520, 326);
+        setSize(540, 386);
     }
 
     void resized() override
@@ -1255,7 +1279,7 @@ public:
             l.setBounds(r.removeFromLeft(166));
             if (extra)
             {
-                extra->setBounds(r.removeFromRight(84));
+                extra->setBounds(r.removeFromRight(94));
                 r.removeFromRight(6);
             }
             c.setBounds(r);
@@ -1265,6 +1289,13 @@ public:
         placeRow(maxLbl, maxBackupsSlider);
         placeRow(srLbl, srBox);
         placeRow(bitLbl, bitBox);
+        placeRow(cacheLbl, cacheMaxSlider, &clearCacheBtn);
+        {
+            auto r = a.removeFromTop(18);
+            r.removeFromLeft(166);
+            cacheUsageLbl.setBounds(r);
+            a.removeFromTop(6);
+        }
         placeRow(rootLbl, rootEd, &browseRootBtn);
         placeRow(ffLbl, ffEd);
 
@@ -1275,15 +1306,32 @@ public:
     }
 
 private:
+    void refreshCacheUsageLabel()
+    {
+        if (stretchCache == nullptr)
+        {
+            cacheUsageLbl.setText("HQ disk cache aktivan u pozadini", juce::dontSendNotification);
+            return;
+        }
+        const auto st = stretchCache->getStats();
+        const double usedMb = static_cast<double>(st.diskBytesUsed) / (1024.0 * 1024.0);
+        const double maxMb = static_cast<double>(st.maxDiskBytes) / (1024.0 * 1024.0);
+        cacheUsageLbl.setText(
+            "Zauzeto na disku: " + juce::String(usedMb, 1) + " MB / " + juce::String(maxMb, 0)
+                + " MB (" + juce::String(st.diskFileCount) + " dat.)",
+            juce::dontSendNotification);
+    }
+
     PreferencesManager& prefsManager;
     std::function<void()> onSaved;
+    StretchCache* stretchCache = nullptr;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ToggleButton autoSaveToggle;
-    juce::Label intLbl, maxLbl, srLbl, bitLbl, rootLbl, ffLbl;
-    juce::Slider intervalSlider, maxBackupsSlider;
+    juce::Label intLbl, maxLbl, srLbl, bitLbl, cacheLbl, cacheUsageLbl, rootLbl, ffLbl;
+    juce::Slider intervalSlider, maxBackupsSlider, cacheMaxSlider;
     juce::ComboBox srBox, bitBox;
     juce::TextEditor rootEd, ffEd;
-    juce::TextButton browseRootBtn, saveBtn, cancelBtn;
+    juce::TextButton clearCacheBtn, browseRootBtn, saveBtn, cancelBtn;
 };
 
 } // namespace
@@ -1415,9 +1463,10 @@ void FileDialogs::showProjectMediaCleanupDialog(ProjectManager& projectManager,
 }
 
 void FileDialogs::showPreferencesDialog(PreferencesManager& prefsManager,
-                                        std::function<void()> onSaved)
+                                        std::function<void()> onSaved,
+                                        StretchCache* stretchCache)
 {
-    launchStyledDialog("Preferences", new PreferencesContent(prefsManager, std::move(onSaved)));
+    launchStyledDialog("Preferences", new PreferencesContent(prefsManager, std::move(onSaved), stretchCache));
 }
 
 } // namespace sluga

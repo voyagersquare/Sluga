@@ -51,6 +51,7 @@ struct ExportResult
     bool ok = false;
     bool cancelled = false;
     int filesWritten = 0;
+    StretchQualityMode usedWarpQuality = StretchQualityMode::HighQualityOffline;
     juce::String summary;
     juce::String errorMessage;
 };

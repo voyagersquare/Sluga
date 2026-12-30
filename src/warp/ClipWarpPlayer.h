@@ -66,7 +66,10 @@ public:
     void publishConfig(const ClipWarpConfig& config);
 
     // Off-RT thread: fast lock-free scalar parameter update (Pitch, Formant, Grain Size, Fluctuation, Beats).
-    void updateParametersLockFree(const WarpParameters& params, double sourceBpm = 120.0) noexcept;
+    // Passing a new non-zero updatedConfigHash invalidates any stale HQ cache slot smoothly back to RT.
+    void updateParametersLockFree(const WarpParameters& params,
+                                  double sourceBpm = 120.0,
+                                  uint64_t updatedConfigHash = 0) noexcept;
 
     // Off-RT thread (Phase 7 StretchCache hook): publishes a pre-rendered HQ stretched buffer
     // matching expectedConfigHash; the audio thread crossfades smoothly from RT -> HQ over ~10 ms.
@@ -122,6 +125,7 @@ private:
     {
         WarpParameters params;
         double sourceBpm = 120.0;
+        uint64_t configHash = 0;
     };
 
     struct HqCacheSlot
@@ -190,6 +194,9 @@ private:
     double smoothedTimeRatio = 1.0;
     float lastOutL = 0.0f;
     float lastOutR = 0.0f;
+    bool microFadeArmed = false;
+    float microStepL = 0.0f;
+    float microStepR = 0.0f;
     int microFadeRemaining = 0;
     int cacheCrossfadeRemaining = 0;
     int cacheCrossfadeTotal = 480; // ~10 ms at 48 kHz

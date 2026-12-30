@@ -28,10 +28,11 @@ bool PreferencesManager::set(const AppPreferences& prefs, juce::String* errorOut
     current = prefs;
     current.autoSaveIntervalMinutes = std::clamp(current.autoSaveIntervalMinutes, 1, 60);
     current.maxBackupCount = std::clamp(current.maxBackupCount, 1, 50);
-    if (current.defaultSampleRate < 44100.0 || current.defaultSampleRate > 192000.0)
-        current.defaultSampleRate = 48000.0;
+    current.defaultSampleRate = (current.defaultSampleRate < 44100.0 || current.defaultSampleRate > 192000.0)
+        ? 48000.0 : current.defaultSampleRate;
     if (current.defaultBitDepth != 16 && current.defaultBitDepth != 24 && current.defaultBitDepth != 32)
         current.defaultBitDepth = 24;
+    current.stretchCacheMaxSizeMb = std::clamp(current.stretchCacheMaxSizeMb, 32, 8192);
 
     auto* obj = new juce::DynamicObject();
     obj->setProperty("autoSaveEnabled", current.autoSaveEnabled);
@@ -39,6 +40,7 @@ bool PreferencesManager::set(const AppPreferences& prefs, juce::String* errorOut
     obj->setProperty("maxBackupCount", current.maxBackupCount);
     obj->setProperty("defaultSampleRate", current.defaultSampleRate);
     obj->setProperty("defaultBitDepth", current.defaultBitDepth);
+    obj->setProperty("stretchCacheMaxSizeMb", current.stretchCacheMaxSizeMb);
     obj->setProperty("defaultProjectsRoot", current.defaultProjectsRoot);
     obj->setProperty("ffmpegExecutablePath", current.ffmpegExecutablePath);
 
@@ -64,6 +66,7 @@ void PreferencesManager::reload()
     current.maxBackupCount = std::clamp(static_cast<int>(parsed.getProperty("maxBackupCount", 10)), 1, 50);
     current.defaultSampleRate = std::clamp(static_cast<double>(parsed.getProperty("defaultSampleRate", 48000.0)), 44100.0, 192000.0);
     current.defaultBitDepth = static_cast<int>(parsed.getProperty("defaultBitDepth", 24));
+    current.stretchCacheMaxSizeMb = std::clamp(static_cast<int>(parsed.getProperty("stretchCacheMaxSizeMb", 512)), 32, 8192);
     const auto root = parsed.getProperty("defaultProjectsRoot", "").toString();
     if (root.isNotEmpty())
         current.defaultProjectsRoot = root;
@@ -90,6 +93,13 @@ juce::File PreferencesManager::getTemplatesDirectory() const
 juce::File PreferencesManager::getRecoveryDirectory() const
 {
     auto dir = FileUtils::getAppDataDirectory().getChildFile("Recovery");
+    dir.createDirectory();
+    return dir;
+}
+
+juce::File PreferencesManager::getStretchCacheDirectory() const
+{
+    auto dir = FileUtils::getAppDataDirectory().getChildFile("StretchCache");
     dir.createDirectory();
     return dir;
 }

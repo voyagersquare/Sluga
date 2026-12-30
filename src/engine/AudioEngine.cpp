@@ -77,16 +77,87 @@ void AudioEngine::TrackRuntime::resetWarpPlayers() noexcept
 // =============================================================================
 // AudioEngine lifecycle
 // =============================================================================
-AudioEngine::AudioEngine()
+AudioEngine::AudioEngine(bool enableStretchCache)
 {
+    stretchCache.setEnabled(enableStretchCache);
     formatManager.registerBasicFormats();
     project = Project::createDefaultDemoProject();
-    prepareOffline(48000.0, 512);
+    prepareOffline(48000.0, 512, StretchQualityMode::RealTime);
 }
 
 AudioEngine::~AudioEngine()
 {
+    stretchCacheAlive->store(false, std::memory_order_release);
+    stretchCache.shutdown();
     shutdownAudioDevice();
+}
+
+void AudioEngine::setStretchCacheEnabled(bool enabled)
+{
+    stretchCache.setEnabled(enabled);
+    const juce::ScopedLock sl(projectLock);
+    if (!enabled)
+    {
+        for (auto& rt : runtimes)
+        {
+            for (int i = 0; i < kMaxArrangementWarpPlayers; ++i)
+                rt->arrangementWarpPlayers[static_cast<size_t>(i)].clearHqCacheBuffer();
+            rt->sessionWarpPlayer.clearHqCacheBuffer();
+        }
+    }
+    else
+    {
+        syncWarpPlayersFromProject(currentWarpQuality);
+    }
+}
+
+void AudioEngine::setStretchCacheDirectory(const juce::File& dir)
+{
+    stretchCache.setCacheDirectory(dir);
+}
+
+void AudioEngine::setStretchCacheMaxSizeMb(int maxMb)
+{
+    stretchCache.setMaxDiskSizeMb(maxMb);
+}
+
+void AudioEngine::clearStretchCache()
+{
+    stretchCache.clearAll();
+    const juce::ScopedLock sl(projectLock);
+    for (auto& rt : runtimes)
+    {
+        for (int i = 0; i < kMaxArrangementWarpPlayers; ++i)
+            rt->arrangementWarpPlayers[static_cast<size_t>(i)].clearHqCacheBuffer();
+        rt->sessionWarpPlayer.clearHqCacheBuffer();
+    }
+}
+
+bool AudioEngine::isClipUsingHqCache(int trackIndex, bool isSession, int clipIndex) const
+{
+    const juce::ScopedTryLock sl(projectLock);
+    if (!sl.isLocked())
+        return false;
+
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(runtimes.size())
+        || trackIndex >= static_cast<int>(project.tracks.size()))
+        return false;
+
+    const auto& rt = *runtimes[static_cast<size_t>(trackIndex)];
+    const auto& track = project.tracks[static_cast<size_t>(trackIndex)];
+    if (isSession)
+        return rt.sessionWarpPlayer.isUsingHqCache();
+
+    if (clipIndex < 0 || clipIndex >= static_cast<int>(track.arrangementClips.size()))
+        return false;
+
+    const auto& clipId = track.arrangementClips[static_cast<size_t>(clipIndex)].id;
+    for (int i = 0; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
+    {
+        if (rt.arrangementPlayerIds[static_cast<size_t>(i)] == clipId)
+            return rt.arrangementWarpPlayers[static_cast<size_t>(i)].isUsingHqCache();
+    }
+    return false;
 }
 
 juce::String AudioEngine::initializeAudioDevice()
@@ -124,11 +195,13 @@ void AudioEngine::shutdownAudioDevice()
     }
 }
 
-void AudioEngine::prepareOffline(double sampleRate, int blockSize)
+void AudioEngine::prepareOffline(double sampleRate, int blockSize, StretchQualityMode quality)
 {
     const juce::ScopedLock sl(projectLock);
     currentSampleRate = std::max(8000.0, sampleRate);
     currentBlockSize = std::max(64, blockSize);
+    currentWarpQuality = quality;
+    transportAnchorResetAtomic.store(true, std::memory_order_relaxed);
     scrubTotalSamplesAtomic.store(std::max(256, static_cast<int>(std::llround(currentSampleRate * 0.045))),
                                   std::memory_order_relaxed);
 
@@ -178,6 +251,128 @@ void AudioEngine::rebuildTempoMapFromProject()
         if (project.tempoMap.size() == 1)
             project.tempoMap[0].bpm = bpm;
     }
+    transportAnchorResetAtomic.store(true, std::memory_order_relaxed);
+}
+
+ClipWarpConfig AudioEngine::makeClipWarpConfig(const Clip& clip,
+                                               const Track& track,
+                                               StretchQualityMode quality,
+                                               uint64_t& outCombinedHash) const
+{
+    ClipWarpConfig cfg;
+    cfg.sourceBuffer = clip.audio.buffer;
+    cfg.sourceSampleRate = clip.audio.sampleRate > 0.0 ? clip.audio.sampleRate : currentSampleRate;
+    cfg.params = clip.warpParams;
+    cfg.tempoMode = track.tempoMode;
+    cfg.warpEnabled = clip.warpEnabled;
+    cfg.muted = clip.muted;
+    cfg.startBeat = clip.startBeat;
+    cfg.lengthBeats = clip.lengthBeats;
+    cfg.loopLengthBeats = clip.loopLengthBeats;
+    cfg.looping = clip.looping;
+    cfg.startTimeSeconds = clip.startTimeSeconds;
+    cfg.sourceBpm = std::clamp(clip.sourceBpm, kMinProjectBpm, kMaxProjectBpm);
+    cfg.gainDb = clip.gainDb;
+    cfg.fadeInBeats = clip.fadeInBeats;
+    cfg.fadeOutBeats = clip.fadeOutBeats;
+
+    if (!clip.warpMap.empty())
+    {
+        cfg.warpMap = clip.warpMap;
+    }
+    else if (clip.audio.isValid())
+    {
+        cfg.warpMap.initializeLinear(clip.audio.buffer->getNumSamples(), cfg.sourceSampleRate, cfg.sourceBpm, 0.0, true);
+    }
+
+    cfg.transientSamples.reserve(clip.analysisSummary.transients.size());
+    for (const auto& tr : clip.analysisSummary.transients)
+        cfg.transientSamples.push_back(tr.samplePosition);
+
+    uint64_t h = clip.computeWarpConfigHash(currentSampleRate, track.tempoMode);
+    auto mix = [&h](uint64_t v) noexcept {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(static_cast<uint64_t>(std::llround(clip.startBeat * 1e6)));
+    mix(static_cast<uint64_t>(std::llround(clip.lengthBeats * 1e6)));
+    mix(static_cast<uint64_t>(std::llround(clip.loopLengthBeats * 1e6)));
+    mix(static_cast<uint64_t>(std::llround(clip.startTimeSeconds * 1e6)));
+    mix(static_cast<uint64_t>(std::llround(clip.gainDb * 1e3)));
+    mix(static_cast<uint64_t>(std::llround(clip.fadeInBeats * 1e5)));
+    mix(static_cast<uint64_t>(std::llround(clip.fadeOutBeats * 1e5)));
+    mix(clip.looping ? 1ULL : 0ULL);
+    mix(clip.muted ? 2ULL : 0ULL);
+    mix(static_cast<uint64_t>(quality));
+    // Include TempoMap fingerprint so tempo changes invalidate stale player HQ cache slots
+    mix(static_cast<uint64_t>(activeTempoMap.getPoints().size()));
+    for (const auto& tp : activeTempoMap.getPoints())
+    {
+        mix(static_cast<uint64_t>(std::llround(tp.beat * 1e6)));
+        mix(static_cast<uint64_t>(std::llround(tp.bpm * 1e6)));
+        mix(tp.linearRampToNext ? 17ULL : 3ULL);
+    }
+
+    cfg.configHash = h;
+    outCombinedHash = h;
+    return cfg;
+}
+
+void AudioEngine::scheduleStretchCacheForSlot(size_t trackIndex,
+                                              bool isSession,
+                                              int slotIndex,
+                                              const juce::String& clipId,
+                                              const ClipWarpConfig& cfg)
+{
+    if (!stretchCache.isEnabled()
+        || currentWarpQuality != StretchQualityMode::RealTime
+        || !cfg.warpEnabled
+        || cfg.tempoMode != TrackTempoMode::Timestretch
+        || !cfg.sourceBuffer
+        || cfg.sourceBuffer->getNumSamples() <= 0)
+    {
+        return;
+    }
+
+    StretchCacheRequest req;
+    req.ownerTag = isSession
+        ? ("t" + juce::String(static_cast<int>(trackIndex)) + "_s")
+        : ("t" + juce::String(static_cast<int>(trackIndex)) + "_a" + juce::String(slotIndex));
+    req.clipConfig = cfg;
+    req.tempoMap = activeTempoMap;
+    req.outputSampleRate = currentSampleRate;
+    req.playerConfigHash = cfg.configHash;
+
+    auto alive = stretchCacheAlive;
+    req.onReady = [this, alive, trackIndex, isSession, slotIndex, clipId](
+                      std::shared_ptr<const juce::AudioBuffer<float>> hqBuf,
+                      double sr,
+                      uint64_t expectedHash,
+                      StretchCacheKey)
+    {
+        if (!alive->load(std::memory_order_acquire) || !hqBuf)
+            return;
+
+        const juce::ScopedLock sl(projectLock);
+        if (!alive->load(std::memory_order_acquire))
+            return;
+        if (trackIndex >= runtimes.size())
+            return;
+
+        auto& rt = *runtimes[trackIndex];
+        if (isSession)
+        {
+            if (rt.sessionPlayerClipId == clipId && rt.sessionPlayerHash == expectedHash)
+                rt.sessionWarpPlayer.publishHqCacheBuffer(std::move(hqBuf), sr, expectedHash);
+        }
+        else if (slotIndex >= 0 && slotIndex < rt.activeArrangementPlayerCount && slotIndex < kMaxArrangementWarpPlayers)
+        {
+            const auto idx = static_cast<size_t>(slotIndex);
+            if (rt.arrangementPlayerIds[idx] == clipId && rt.arrangementPlayerHashes[idx] == expectedHash)
+                rt.arrangementWarpPlayers[idx].publishHqCacheBuffer(std::move(hqBuf), sr, expectedHash);
+        }
+    };
+
+    stretchCache.requestRender(req);
 }
 
 void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
@@ -189,57 +384,6 @@ void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
         for (auto& rt : runtimes)
             rt->prepare(currentSampleRate, currentBlockSize, currentWarpQuality);
     }
-
-    auto makeConfig = [this, quality](const Clip& clip, const Track& track, uint64_t& outCombinedHash) -> ClipWarpConfig
-    {
-        ClipWarpConfig cfg;
-        cfg.sourceBuffer = clip.audio.buffer;
-        cfg.sourceSampleRate = clip.audio.sampleRate > 0.0 ? clip.audio.sampleRate : currentSampleRate;
-        cfg.params = clip.warpParams;
-        cfg.tempoMode = track.tempoMode;
-        cfg.warpEnabled = clip.warpEnabled;
-        cfg.muted = clip.muted;
-        cfg.startBeat = clip.startBeat;
-        cfg.lengthBeats = clip.lengthBeats;
-        cfg.loopLengthBeats = clip.loopLengthBeats;
-        cfg.looping = clip.looping;
-        cfg.startTimeSeconds = clip.startTimeSeconds;
-        cfg.sourceBpm = std::clamp(clip.sourceBpm, kMinProjectBpm, kMaxProjectBpm);
-        cfg.gainDb = clip.gainDb;
-        cfg.fadeInBeats = clip.fadeInBeats;
-        cfg.fadeOutBeats = clip.fadeOutBeats;
-
-        if (!clip.warpMap.empty())
-        {
-            cfg.warpMap = clip.warpMap;
-        }
-        else if (clip.audio.isValid())
-        {
-            cfg.warpMap.initializeLinear(clip.audio.buffer->getNumSamples(), cfg.sourceSampleRate, cfg.sourceBpm, 0.0, true);
-        }
-
-        cfg.transientSamples.reserve(clip.analysisSummary.transients.size());
-        for (const auto& tr : clip.analysisSummary.transients)
-            cfg.transientSamples.push_back(tr.samplePosition);
-
-        uint64_t h = clip.computeWarpConfigHash(currentSampleRate, track.tempoMode);
-        auto mix = [&h](uint64_t v) noexcept {
-            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        };
-        mix(static_cast<uint64_t>(std::llround(clip.startBeat * 1e6)));
-        mix(static_cast<uint64_t>(std::llround(clip.lengthBeats * 1e6)));
-        mix(static_cast<uint64_t>(std::llround(clip.loopLengthBeats * 1e6)));
-        mix(static_cast<uint64_t>(std::llround(clip.startTimeSeconds * 1e6)));
-        mix(static_cast<uint64_t>(std::llround(clip.gainDb * 1e3)));
-        mix(static_cast<uint64_t>(std::llround(clip.fadeInBeats * 1e5)));
-        mix(static_cast<uint64_t>(std::llround(clip.fadeOutBeats * 1e5)));
-        mix(clip.looping ? 1ULL : 0ULL);
-        mix(clip.muted ? 2ULL : 0ULL);
-        mix(static_cast<uint64_t>(quality));
-        cfg.configHash = h;
-        outCombinedHash = h;
-        return cfg;
-    };
 
     ensureRuntimeCount(project.tracks.size());
     for (size_t ti = 0; ti < project.tracks.size(); ++ti)
@@ -256,13 +400,18 @@ void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
                 break;
 
             uint64_t h = 0;
-            auto cfg = makeConfig(clip, track, h);
-            if (qualityChanged || rt.arrangementPlayerHashes[static_cast<size_t>(slot)] != h
-                || rt.arrangementPlayerIds[static_cast<size_t>(slot)] != clip.id)
+            auto cfg = makeClipWarpConfig(clip, track, quality, h);
+            const auto slotIdx = static_cast<size_t>(slot);
+            if (qualityChanged || rt.arrangementPlayerHashes[slotIdx] != h
+                || rt.arrangementPlayerIds[slotIdx] != clip.id)
             {
-                rt.arrangementWarpPlayers[static_cast<size_t>(slot)].publishConfig(cfg);
-                rt.arrangementPlayerHashes[static_cast<size_t>(slot)] = h;
-                rt.arrangementPlayerIds[static_cast<size_t>(slot)] = clip.id;
+                if (quality == StretchQualityMode::HighQualityOffline)
+                    rt.arrangementWarpPlayers[slotIdx].clearHqCacheBuffer();
+                rt.arrangementWarpPlayers[slotIdx].publishConfig(cfg);
+                rt.arrangementPlayerHashes[slotIdx] = h;
+                rt.arrangementPlayerIds[slotIdx] = clip.id;
+                if (quality == StretchQualityMode::RealTime)
+                    scheduleStretchCacheForSlot(ti, false, slot, clip.id, cfg);
             }
             ++slot;
         }
@@ -270,9 +419,11 @@ void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
         for (int i = slot; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
         {
             ClipWarpConfig emptyCfg;
+            rt.arrangementWarpPlayers[static_cast<size_t>(i)].clearHqCacheBuffer();
             rt.arrangementWarpPlayers[static_cast<size_t>(i)].publishConfig(emptyCfg);
             rt.arrangementPlayerHashes[static_cast<size_t>(i)] = 0;
             rt.arrangementPlayerIds[static_cast<size_t>(i)].clear();
+            stretchCache.cancelOwner("t" + juce::String(static_cast<int>(ti)) + "_a" + juce::String(i));
         }
         rt.activeArrangementPlayerCount = slot;
 
@@ -284,16 +435,20 @@ void AudioEngine::syncWarpPlayersFromProject(StretchQualityMode quality)
             if (sClip.type == ClipType::Audio && sClip.audio.isValid())
             {
                 uint64_t sh = 0;
-                auto sCfg = makeConfig(sClip, track, sh);
+                auto sCfg = makeClipWarpConfig(sClip, track, quality, sh);
                 sCfg.startBeat = 0.0;
                 sCfg.looping = true;
                 sCfg.loopLengthBeats = std::max(0.5, sClip.loopLengthBeats);
                 sCfg.lengthBeats = 1.0e9; // Continuous session loop
                 if (qualityChanged || rt.sessionPlayerHash != sh || rt.sessionPlayerClipId != sClip.id)
                 {
+                    if (quality == StretchQualityMode::HighQualityOffline)
+                        rt.sessionWarpPlayer.clearHqCacheBuffer();
                     rt.sessionWarpPlayer.publishConfig(sCfg);
                     rt.sessionPlayerHash = sh;
                     rt.sessionPlayerClipId = sClip.id;
+                    if (quality == StretchQualityMode::RealTime)
+                        scheduleStretchCacheForSlot(ti, true, 0, sClip.id, sCfg);
                 }
             }
         }
@@ -429,20 +584,33 @@ void AudioEngine::updateClipWarpParametersRealtime(int trackIndex, bool isSessio
         return;
     }
 
-    // Same mode -> push scalar parameter update lock-free without resetting engine state
+    // Same mode -> push scalar parameter update lock-free without resetting engine state,
+    // invalidate stale HQ cache cleanly via updatedConfigHash, and trigger background HQ refresh.
     ensureRuntimeCount(project.tracks.size());
     auto& rt = *runtimes[static_cast<size_t>(trackIndex)];
+    uint64_t newHash = 0;
+    auto updatedCfg = makeClipWarpConfig(*clip, track, currentWarpQuality, newHash);
+
     if (isSession)
     {
-        rt.sessionWarpPlayer.updateParametersLockFree(params, clip->sourceBpm);
+        updatedCfg.startBeat = 0.0;
+        updatedCfg.looping = true;
+        updatedCfg.loopLengthBeats = std::max(0.5, clip->loopLengthBeats);
+        updatedCfg.lengthBeats = 1.0e9;
+        rt.sessionPlayerHash = newHash;
+        rt.sessionWarpPlayer.updateParametersLockFree(params, clip->sourceBpm, newHash);
+        scheduleStretchCacheForSlot(static_cast<size_t>(trackIndex), true, 0, clip->id, updatedCfg);
     }
     else
     {
         for (int i = 0; i < rt.activeArrangementPlayerCount && i < kMaxArrangementWarpPlayers; ++i)
         {
-            if (rt.arrangementPlayerIds[static_cast<size_t>(i)] == clip->id)
+            const auto slotIdx = static_cast<size_t>(i);
+            if (rt.arrangementPlayerIds[slotIdx] == clip->id)
             {
-                rt.arrangementWarpPlayers[static_cast<size_t>(i)].updateParametersLockFree(params, clip->sourceBpm);
+                rt.arrangementPlayerHashes[slotIdx] = newHash;
+                rt.arrangementWarpPlayers[slotIdx].updateParametersLockFree(params, clip->sourceBpm, newHash);
+                scheduleStretchCacheForSlot(static_cast<size_t>(trackIndex), false, i, clip->id, updatedCfg);
                 break;
             }
         }
@@ -654,12 +822,14 @@ void AudioEngine::finishRecordingCommit()
 void AudioEngine::returnToZero()
 {
     playheadBeatAtomic.store(0.0, std::memory_order_relaxed);
+    transportAnchorResetAtomic.store(true, std::memory_order_relaxed);
     lastMetroStep = -1;
 }
 
 void AudioEngine::setPlayheadBeat(double beat)
 {
     playheadBeatAtomic.store(std::max(0.0, beat), std::memory_order_relaxed);
+    transportAnchorResetAtomic.store(true, std::memory_order_relaxed);
     lastMetroStep = -1;
 }
 
@@ -667,6 +837,7 @@ void AudioEngine::scrubToBeat(double beat)
 {
     const double clamped = std::max(0.0, beat);
     playheadBeatAtomic.store(clamped, std::memory_order_relaxed);
+    transportAnchorResetAtomic.store(true, std::memory_order_relaxed);
     lastMetroStep = -1;
     if (!isPlaying())
     {
@@ -1100,16 +1271,16 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
         if (outputChannelData[ch])
             juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
 
-    // Try locking in real-time, blocking lock in offline export
-    std::unique_ptr<juce::ScopedLock> blockingLock;
-    std::unique_ptr<juce::ScopedTryLock> tryLock;
+    // Try locking in real-time, blocking lock in offline export (stack-allocated: zero heap allocations)
+    std::optional<juce::ScopedLock> blockingLock;
+    std::optional<juce::ScopedTryLock> tryLock;
     if (offlineMode)
     {
-        blockingLock = std::make_unique<juce::ScopedLock>(projectLock);
+        blockingLock.emplace(projectLock);
     }
     else
     {
-        tryLock = std::make_unique<juce::ScopedTryLock>(projectLock);
+        tryLock.emplace(projectLock);
         if (!tryLock->isLocked())
             return;
     }
@@ -1133,14 +1304,38 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
             rt->resetAllNotes();
             rt->resetWarpPlayers();
         }
+        transportAnchorValid = false;
     }
+    const bool justStartedPlaying = playing && !wasPlayingPrevBlock;
     wasPlayingPrevBlock = playing;
 
-    // Advance playhead via TempoMap (supports both constant BPM and stepped/ramped tempo automation)
+    // Advance playhead via sample-anchored TempoMap (zero cumulative drift over 10+ minutes)
     double curBeat = playheadBeatAtomic.load(std::memory_order_relaxed);
-    const double curSec = activeTempoMap.beatToSeconds(curBeat);
-    const double nextSec = curSec + static_cast<double>(numSamples) / currentSampleRate;
-    const double rawNextBeat = playing ? activeTempoMap.secondsToBeat(nextSec) : curBeat;
+    const bool anchorReset = transportAnchorResetAtomic.exchange(false, std::memory_order_relaxed);
+    if (playing && (!transportAnchorValid || justStartedPlaying || anchorReset))
+    {
+        transportAnchorSec = activeTempoMap.beatToSeconds(curBeat);
+        transportElapsedSamples = 0;
+        transportAnchorValid = true;
+    }
+
+    double curSec = 0.0;
+    double nextSec = 0.0;
+    double rawNextBeat = curBeat;
+    if (playing)
+    {
+        curSec = transportAnchorSec + static_cast<double>(transportElapsedSamples) / currentSampleRate;
+        nextSec = transportAnchorSec + static_cast<double>(transportElapsedSamples + numSamples) / currentSampleRate;
+        curBeat = activeTempoMap.secondsToBeat(curSec);
+        rawNextBeat = activeTempoMap.secondsToBeat(nextSec);
+        transportElapsedSamples += numSamples;
+    }
+    else
+    {
+        curSec = activeTempoMap.beatToSeconds(curBeat);
+        nextSec = curSec;
+    }
+
     const double blockBeats = playing ? std::max(0.0, rawNextBeat - curBeat) : 0.0;
     const double bpm = activeTempoMap.bpmAtBeat(curBeat + 0.5 * blockBeats);
     double nextBeat = rawNextBeat;
@@ -1153,6 +1348,8 @@ void AudioEngine::renderBlock(const float* const* inputChannelData, int numInput
         {
             nextBeat = project.loopStartBeat + (nextBeat - project.loopEndBeat);
             wrappedLoop = true;
+            transportAnchorSec = activeTempoMap.beatToSeconds(nextBeat);
+            transportElapsedSamples = 0;
         }
     }
 
@@ -1568,6 +1765,7 @@ EngineTelemetry AudioEngine::getTelemetry() const
     t.sampleRate = currentSampleRate;
     t.bufferSize = currentBlockSize;
     t.warpLatencySamples = reportedWarpLatencyAtomic.load(std::memory_order_relaxed);
+    t.hqCachePendingJobs = stretchCache.getStats().pendingJobs;
     t.cpuLoad = cpuLoadAtomic.load(std::memory_order_relaxed);
     t.masterMeter.peakL = masterPeakL.load(std::memory_order_relaxed);
     t.masterMeter.peakR = masterPeakR.load(std::memory_order_relaxed);
@@ -1583,6 +1781,7 @@ EngineTelemetry AudioEngine::getTelemetry() const
     const juce::ScopedTryLock sl(projectLock);
     if (sl.isLocked())
     {
+        int cachedActive = 0;
         t.trackMeters.resize(runtimes.size());
         for (size_t i = 0; i < runtimes.size(); ++i)
         {
@@ -1591,7 +1790,14 @@ EngineTelemetry AudioEngine::getTelemetry() const
             t.trackMeters[i].rmsL = runtimes[i]->rmsL;
             t.trackMeters[i].rmsR = runtimes[i]->rmsR;
             t.trackMeters[i].compGrDb = runtimes[i]->compressor.getGainReductionDb();
+
+            for (int pi = 0; pi < runtimes[i]->activeArrangementPlayerCount && pi < kMaxArrangementWarpPlayers; ++pi)
+                if (runtimes[i]->arrangementWarpPlayers[static_cast<size_t>(pi)].isUsingHqCache())
+                    ++cachedActive;
+            if (runtimes[i]->sessionWarpPlayer.isUsingHqCache())
+                ++cachedActive;
         }
+        t.hqCacheActiveCount = cachedActive;
     }
     return t;
 }

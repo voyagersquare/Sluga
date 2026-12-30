@@ -109,6 +109,8 @@ add_library(SlugaCore STATIC
     src/warp/AudioQuantizer.cpp
     src/warp/ClipWarpPlayer.h
     src/warp/ClipWarpPlayer.cpp
+    src/warp/StretchCache.h
+    src/warp/StretchCache.cpp
     src/services/FileUtils.h
     src/services/FileUtils.cpp
     src/services/PreferencesManager.h
@@ -242,6 +244,8 @@ if(SLUGA_BUILD_TESTS)
     target_sources(SlugaTests PRIVATE
         tests/SlugaTests.cpp
         tests/WarpTests.cpp
+        tests/WarpBenchAndSamples.h
+        tests/WarpBenchAndSamples.cpp
     )
     target_link_libraries(SlugaTests PRIVATE
         SlugaCore

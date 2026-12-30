@@ -12,6 +12,7 @@ struct AppPreferences
     int maxBackupCount = 10;
     double defaultSampleRate = 48000.0;
     int defaultBitDepth = 24;
+    int stretchCacheMaxSizeMb = 512;
     juce::String defaultProjectsRoot;
     juce::String ffmpegExecutablePath;
 };
@@ -28,6 +29,7 @@ public:
     juce::File getDefaultProjectsRoot() const;
     juce::File getTemplatesDirectory() const;
     juce::File getRecoveryDirectory() const;
+    juce::File getStretchCacheDirectory() const;
 
 private:
     juce::File storageFile;

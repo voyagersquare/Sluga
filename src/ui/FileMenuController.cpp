@@ -54,6 +54,8 @@ FileMenuController::FileMenuController(AudioEngine& engine,
       onUiRefresh(std::move(onUiRefreshCb)),
       onQuitRequested(std::move(onQuitRequestedCb))
 {
+    audioEngine.setStretchCacheDirectory(preferencesManager.getStretchCacheDirectory());
+    audioEngine.setStretchCacheMaxSizeMb(preferencesManager.get().stretchCacheMaxSizeMb);
     autoSaveService.onAutoSaveStatus = [this](const juce::String& msg) {
         if (onStatus) onStatus(msg);
     };
@@ -922,10 +924,14 @@ void FileMenuController::actionProjectMediaAndCleanup()
 
 void FileMenuController::actionPreferences()
 {
-    FileDialogs::showPreferencesDialog(preferencesManager, [this] {
-        autoSaveService.refreshScheduleFromPreferences();
-        if (onStatus) onStatus("Postavke (Preferences) su spremljene.");
-    });
+    FileDialogs::showPreferencesDialog(
+        preferencesManager,
+        [this] {
+            autoSaveService.refreshScheduleFromPreferences();
+            audioEngine.setStretchCacheMaxSizeMb(preferencesManager.get().stretchCacheMaxSizeMb);
+            if (onStatus) onStatus("Postavke (Preferences) su spremljene.");
+        },
+        &audioEngine.getStretchCache());
 }
 
 void FileMenuController::actionExit()

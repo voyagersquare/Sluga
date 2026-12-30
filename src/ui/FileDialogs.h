@@ -5,6 +5,7 @@
 #include "services/ImportService.h"
 #include "services/PreferencesManager.h"
 #include "services/ProjectManager.h"
+#include "warp/StretchCache.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
@@ -89,7 +90,8 @@ public:
 
     // 10. Preferences dialog (Ctrl+,)
     static void showPreferencesDialog(PreferencesManager& prefsManager,
-                                      std::function<void()> onSaved);
+                                      std::function<void()> onSaved,
+                                      StretchCache* stretchCache = nullptr);
 };
 
 } // namespace sluga

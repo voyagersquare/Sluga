@@ -20,6 +20,8 @@ inline double wrapPositive(double value, double period) noexcept
     double r = std::fmod(value, period);
     if (r < 0.0)
         r += period;
+    if (period - r <= 1e-9 * std::max(1.0, period))
+        r = 0.0;
     return r;
 }
 } // namespace
@@ -112,7 +114,9 @@ void ClipWarpPlayer::publishConfig(const ClipWarpConfig& config)
     pendingSlotIndex.store(writeIdx, std::memory_order_release);
 }
 
-void ClipWarpPlayer::updateParametersLockFree(const WarpParameters& params, double sourceBpm) noexcept
+void ClipWarpPlayer::updateParametersLockFree(const WarpParameters& params,
+                                              double sourceBpm,
+                                              uint64_t updatedConfigHash) noexcept
 {
     const int active = activeParamIndex.load(std::memory_order_acquire);
     const int pending = pendingParamIndex.load(std::memory_order_acquire);
@@ -129,6 +133,7 @@ void ClipWarpPlayer::updateParametersLockFree(const WarpParameters& params, doub
     auto& slot = paramSlots[static_cast<size_t>(writeIdx)];
     slot.params = params;
     slot.sourceBpm = sourceBpm;
+    slot.configHash = updatedConfigHash;
     pendingParamIndex.store(writeIdx, std::memory_order_release);
 }
 
@@ -169,6 +174,9 @@ void ClipWarpPlayer::resetPlaybackState() noexcept
     smoothedTimeRatio = 1.0;
     lastOutL = 0.0f;
     lastOutR = 0.0f;
+    microFadeArmed = false;
+    microStepL = 0.0f;
+    microStepR = 0.0f;
     microFadeRemaining = 0;
     cacheCrossfadeRemaining = 0;
     wasUsingHqCache = false;
@@ -266,7 +274,11 @@ void ClipWarpPlayer::consumePendingUpdates() noexcept
         if (modeOrBufferChanged)
         {
             streamingActive = false;
-            microFadeRemaining = kMicroFadeSamples;
+            if (std::abs(lastOutL) > 1e-4f || std::abs(lastOutR) > 1e-4f)
+            {
+                microFadeArmed = true;
+                microFadeRemaining = kMicroFadeSamples;
+            }
         }
     }
 
@@ -276,6 +288,10 @@ void ClipWarpPlayer::consumePendingUpdates() noexcept
         activeParamIndex.store(nextParam, std::memory_order_release);
         auto& activeSlot = slots[static_cast<size_t>(activeSlotIndex.load(std::memory_order_relaxed))];
         const auto& pm = paramSlots[static_cast<size_t>(nextParam)];
+        activeSlot.config.params = pm.params;
+        activeSlot.config.sourceBpm = pm.sourceBpm;
+        if (pm.configHash != 0)
+            activeSlot.config.configHash = pm.configHash;
         if (activeSlot.engine)
             applyWarpParameters(*activeSlot.engine, pm.params, pm.sourceBpm);
     }
@@ -441,13 +457,34 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
 
     if (hqReady != wasUsingHqCache)
     {
-        cacheCrossfadeRemaining = cacheCrossfadeTotal;
+        if (hqReady)
+        {
+            // RT -> HQ: smooth 10 ms equal-power crossfade if RT stream is already audible;
+            // if starting cold with a warm HQ cache, start directly from HQ with zero RT overhead.
+            cacheCrossfadeRemaining = streamingActive ? cacheCrossfadeTotal : 0;
+        }
+        else
+        {
+            // HQ -> RT (e.g. live slider edit invalidated cache): re-prime RT engine at current position
+            // and apply transient-preserving de-click step cancellation from previous HQ output sample.
+            cacheCrossfadeRemaining = 0;
+            if (streamingActive)
+            {
+                streamingActive = false;
+                if (std::abs(lastOutL) > 1e-4f || std::abs(lastOutR) > 1e-4f)
+                {
+                    microFadeArmed = true;
+                    microFadeRemaining = kMicroFadeSamples;
+                }
+            }
+        }
         wasUsingHqCache = hqReady;
     }
     usingHqCacheAtomic.store(hqReady, std::memory_order_relaxed);
 
-    const int activeLatency = hqReady ? 0 : (slot.engine->isBypassActive() ? 0 : slot.engine->getLatency());
-    reportedLatencyAtomic.store(activeLatency, std::memory_order_relaxed);
+    const int engineLatency = slot.engine->isBypassActive() ? 0 : slot.engine->getLatency();
+    const int reportedLatency = (hqReady && cacheCrossfadeRemaining == 0) ? 0 : engineLatency;
+    reportedLatencyAtomic.store(reportedLatency, std::memory_order_relaxed);
 
     // Determine active sample range inside [0 .. numSamples) overlapping [clip.startBeat, clipEndBeat)
     int startSample = 0;
@@ -467,13 +504,47 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
         return false;
 
     const double activeStartSec = blockStartSec + static_cast<double>(startSample) / outputSampleRate;
-    const double activeStartBeat = tempoMap.secondsToBeat(activeStartSec);
-    const double activeMidSec = activeStartSec + 0.5 * static_cast<double>(activeSamples) / outputSampleRate;
-    const double activeMidBeat = tempoMap.secondsToBeat(activeMidSec);
+    const double activeStartBeat = (startSample == 0) ? blockStartBeat : tempoMap.secondsToBeat(activeStartSec);
+    const double activeEndSec = activeStartSec + static_cast<double>(activeSamples) / outputSampleRate;
+    const double activeEndBeat = tempoMap.secondsToBeat(activeEndSec);
 
     const double rawLocalBeat = std::max(0.0, activeStartBeat - cfg.startBeat);
     const double loopLen = (cfg.looping && cfg.loopLengthBeats > 0.05) ? cfg.loopLengthBeats : cfg.lengthBeats;
-    const double effLocalBeat = cfg.looping ? wrapPositive(rawLocalBeat, loopLen) : rawLocalBeat;
+
+    // Sample-accurate sub-block splitting when a looping clip crosses a loop boundary mid-block.
+    // Guarantees < 0.05 ms transient alignment on every loop iteration regardless of buffer size.
+    bool snappedToLoopBoundary = false;
+    if (cfg.looping && loopLen > 0.05)
+    {
+        const int64_t startLoopIdx = static_cast<int64_t>(std::floor((rawLocalBeat + 1e-9) / loopLen));
+        const double nextLoopBeat = cfg.startBeat + static_cast<double>(startLoopIdx + 1) * loopLen;
+        if (nextLoopBeat < activeEndBeat - 1e-9)
+        {
+            const double wrapSec = tempoMap.beatToSeconds(nextLoopBeat);
+            const int splitOff = static_cast<int>(std::llround((wrapSec - activeStartSec) * outputSampleRate));
+            if (splitOff > 0 && splitOff < activeSamples)
+            {
+                const int firstCount = startSample + splitOff;
+                const bool p1 = renderTimestretched(slot, dstL, dstR, firstCount, blockStartBeat, tempoMap, transportWrappedLoop);
+                const bool p2 = renderTimestretched(slot,
+                                                    dstL + firstCount,
+                                                    dstR + firstCount,
+                                                    activeSamples - splitOff,
+                                                    nextLoopBeat,
+                                                    tempoMap,
+                                                    true);
+                return p1 || p2;
+            }
+            if (splitOff <= 0)
+                snappedToLoopBoundary = true;
+        }
+    }
+
+    const double activeMidSec = activeStartSec + 0.5 * static_cast<double>(activeSamples) / outputSampleRate;
+    const double activeMidBeat = tempoMap.secondsToBeat(activeMidSec);
+    const double effLocalBeat = snappedToLoopBoundary
+        ? 0.0
+        : (cfg.looping ? wrapPositive(rawLocalBeat, loopLen) : rawLocalBeat);
 
     // Detect clip loop boundary crossing, transport loop wrap, or playhead jump
     const double targetSrcDouble = cfg.warpMap.beatToSource(effLocalBeat);
@@ -483,10 +554,11 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
 
     const bool playheadJumped = !streamingActive
         || transportWrappedLoop
+        || snappedToLoopBoundary
         || (lastRenderedBeat >= 0.0 && std::abs(activeStartBeat - lastRenderedBeat) > std::max(0.05, blockBeats * 2.5));
 
     const bool wrappedInsideClip = cfg.looping && streamingActive
-        && (wrapPositive(rawLocalBeat, loopLen) < wrapPositive(std::max(0.0, lastRenderedBeat - cfg.startBeat), loopLen) - 1e-4);
+        && (effLocalBeat < wrapPositive(std::max(0.0, lastRenderedBeat - cfg.startBeat), loopLen) - 1e-4);
 
     // Render live RT engine unless we're fully settled on HQ cache (not crossfading)
     const bool needRtEngine = !hqReady || cacheCrossfadeRemaining > 0;
@@ -497,8 +569,11 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
     {
         if (playheadJumped || wrappedInsideClip)
         {
-            if (streamingActive)
+            if (streamingActive && (std::abs(lastOutL) > 1e-4f || std::abs(lastOutR) > 1e-4f))
+            {
+                microFadeArmed = true;
                 microFadeRemaining = kMicroFadeSamples;
+            }
             primeStretchEngineAt(slot, targetSrcSample, baseTimeRatio);
             streamingActive = true;
         }
@@ -507,8 +582,8 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
             // Gentle closed-loop drift correction against WarpMap across tempo ramps & segment boundaries
             const bool isSpectral = (slot.engineMode == WarpMode::Complex || slot.engineMode == WarpMode::ComplexPro);
             const double leadSamples = isSpectral
-                ? (static_cast<double>(activeLatency) / std::max(0.25, baseTimeRatio))
-                : static_cast<double>(activeLatency);
+                ? (static_cast<double>(engineLatency) / std::max(0.25, baseTimeRatio))
+                : static_cast<double>(engineLatency);
             const double expectedFeed = targetSrcDouble + leadSamples;
             const double feedErrSamples = expectedFeed - static_cast<double>(sourceFeedCursor);
             double correctedRatio = baseTimeRatio;
@@ -521,7 +596,11 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
             else if (std::abs(feedErrSamples) >= outputSampleRate * 0.50)
             {
                 // Large divergence (e.g. abrupt WarpMap drag while playing): smooth seek resync
-                microFadeRemaining = kMicroFadeSamples;
+                if (std::abs(lastOutL) > 1e-4f || std::abs(lastOutR) > 1e-4f)
+                {
+                    microFadeArmed = true;
+                    microFadeRemaining = kMicroFadeSamples;
+                }
                 primeStretchEngineAt(slot, targetSrcSample, baseTimeRatio);
             }
 
@@ -563,16 +642,9 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
                 if (consumed == 0 && got == 0)
                     break;
             }
-            else if (cfg.looping && loopLen > 0.05)
-            {
-                // Reached source end while looping: wrap cleanly back to beat 0 source position
-                sourceFeedCursor = std::clamp<int64_t>(cfg.warpMap.beatToSourceRounded(0.0), 0, std::max<int64_t>(0, srcLen - 1));
-                slot.engine->seek(sourceFeedCursor);
-                microFadeRemaining = kMicroFadeSamples;
-            }
             else
             {
-                // Finite clip tail: drain via flush()
+                // Finite clip tail or last 1-2 samples before exact sub-block loop split: drain cleanly via flush()
                 const int flushed = slot.engine->flush(outPtrs, remainingOut);
                 produced += flushed;
                 if (flushed == 0)
@@ -650,9 +722,16 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
 
         if (microFadeRemaining > 0)
         {
-            const float alpha = 1.0f - static_cast<float>(microFadeRemaining) / static_cast<float>(kMicroFadeSamples);
-            outL = lastOutL * (1.0f - alpha) + outL * alpha;
-            outR = lastOutR * (1.0f - alpha) + outR * alpha;
+            if (microFadeArmed)
+            {
+                microStepL = lastOutL - outL;
+                microStepR = lastOutR - outR;
+                microFadeArmed = false;
+            }
+            const double t = 1.0 - static_cast<double>(microFadeRemaining) / static_cast<double>(kMicroFadeSamples);
+            const float env = static_cast<float>(0.5 * (1.0 + std::cos(t * 3.14159265358979323846)));
+            outL += microStepL * env;
+            outR += microStepR * env;
             --microFadeRemaining;
         }
 
@@ -662,6 +741,7 @@ bool ClipWarpPlayer::renderTimestretched(SnapshotSlot& slot,
         lastOutR = outR;
     }
 
+    streamingActive = true;
     lastRenderedBeat = tempoMap.secondsToBeat(activeStartSec + static_cast<double>(renderCount) / outputSampleRate);
     return true;
 }

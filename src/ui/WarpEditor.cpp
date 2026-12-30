@@ -909,15 +909,19 @@ void WarpEditor::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
         g.drawText(badgeText, infoBadge.reduced(4, 0), juce::Justification::centred, true);
 
-        // Latency & interaction hint footer in sidebar
+        // Latency, HQ StretchCache status & interaction hint footer in sidebar
         auto hintRect = juce::Rectangle<int>(sidebarRect.getX() + 8, drumGroupBox.getBottom() + 6,
                                              sidebarRect.getWidth() - 16,
                                              std::max(16, sidebarRect.getBottom() - drumGroupBox.getBottom() - 10));
-        g.setColour(theme::textMuted);
+        const bool clipCached = audioEngine.isClipUsingHqCache(target.trackIndex, target.isSession, target.clipIndex);
+        const juce::String cacheBadge = clipCached
+            ? "HQ Cached"
+            : (lastTelemetry.hqCachePendingJobs > 0 ? "HQ Caching..." : "RT Engine");
+        g.setColour(clipCached ? theme::accentGreen : theme::textMuted);
         g.setFont(juce::Font(juce::FontOptions(9.5f)));
         const juce::String latText = (lastTelemetry.warpLatencySamples > 0)
-            ? ("PDC Latency: " + juce::String(lastTelemetry.warpLatencySamples) + " smp  |  Shift+Drag slides wave")
-            : "Dbl-Click transient: promote  |  Shift+Drag: slide wave";
+            ? (cacheBadge + "  |  PDC: " + juce::String(lastTelemetry.warpLatencySamples) + " smp  |  Shift+Drag: slide")
+            : (cacheBadge + "  |  Dbl-Click trans: add  |  Shift+Drag: slide");
         g.drawFittedText(latText, hintRect, juce::Justification::topLeft, 2);
     }
 

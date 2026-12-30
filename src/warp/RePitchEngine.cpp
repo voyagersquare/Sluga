@@ -351,23 +351,79 @@ void RePitchEngine::synthesizeSamplePolyphase(float* const* outputChannels, int 
 
 void RePitchEngine::synthesizeSampleDynamicAA(float* const* outputChannels, int outIndex, double cutoff, int halfWidth) noexcept
 {
-    const double invHalfWidth = 1.0 / static_cast<double>(halfWidth);
     const int kMin = -halfWidth + 1;
     const int kMax = halfWidth;
+    const float fReadFrac = static_cast<float>(readFrac);
+    const float fInvHalf = 1.0f / static_cast<float>(halfWidth);
+    const float fCutoff = static_cast<float>(cutoff);
+    const float kScale = fInvHalf * static_cast<float>(kKaiserTableSize);
+    const float sScale = fCutoff * static_cast<float>(kSincOversample);
+    const size_t sMaxIdx = sincTable.size() - 2;
+    const float* kTbl = kaiserTable.data();
+    const float* sTbl = sincTable.data();
 
-    double accum[2] = { 0.0, 0.0 };
-    double weightSum = 0.0;
+    const int64_t startPos = readIndex + static_cast<int64_t>(kMin);
+    const bool interiorFast = (startPos >= 0) && (readIndex + static_cast<int64_t>(kMax) < ringWritePos);
+
+    if (interiorFast && numChannels == 2)
+    {
+        const float* ring0 = ringBuffers[0].data();
+        const float* ring1 = ringBuffers[1].data();
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float weightSum = 0.0f;
+
+        for (int k = kMin; k <= kMax; ++k)
+        {
+            const float ad = std::abs(fReadFrac - static_cast<float>(k));
+            const float ks = ad * kScale;
+            const size_t ki = static_cast<size_t>(ks);
+            if (ki >= static_cast<size_t>(kKaiserTableSize))
+                continue;
+            const float kf = ks - static_cast<float>(ki);
+            const float kw = kTbl[ki] + kf * (kTbl[ki + 1] - kTbl[ki]);
+
+            const float ss = ad * sScale;
+            const size_t si = static_cast<size_t>(ss);
+            const float sw = (si <= sMaxIdx)
+                ? (sTbl[si] + (ss - static_cast<float>(si)) * (sTbl[si + 1] - sTbl[si]))
+                : 0.0f;
+
+            const float w = kw * sw;
+            weightSum += w;
+            const size_t slot = static_cast<size_t>((readIndex + static_cast<int64_t>(k)) & ringMask);
+            acc0 += w * ring0[slot];
+            acc1 += w * ring1[slot];
+        }
+
+        const float invNorm = (std::abs(weightSum) > 1e-9f) ? (1.0f / weightSum) : 1.0f;
+        if (outputChannels[0] != nullptr)
+            outputChannels[0][outIndex] = acc0 * invNorm;
+        if (outputChannels[1] != nullptr)
+            outputChannels[1][outIndex] = acc1 * invNorm;
+        return;
+    }
+
+    float accum[2] = { 0.0f, 0.0f };
+    float weightSum = 0.0f;
 
     for (int k = kMin; k <= kMax; ++k)
     {
-        const double d = readFrac - static_cast<double>(k);
-        const double normPos = std::abs(d) * invHalfWidth;
-        if (normPos >= 1.0)
+        const float ad = std::abs(fReadFrac - static_cast<float>(k));
+        const float ks = ad * kScale;
+        const size_t ki = static_cast<size_t>(ks);
+        if (ki >= static_cast<size_t>(kKaiserTableSize))
             continue;
+        const float kf = ks - static_cast<float>(ki);
+        const float kw = kTbl[ki] + kf * (kTbl[ki + 1] - kTbl[ki]);
 
-        const double w = static_cast<double>(lookupKaiser(normPos))
-                       * cutoff
-                       * static_cast<double>(lookupSinc(d * cutoff));
+        const float ss = ad * sScale;
+        const size_t si = static_cast<size_t>(ss);
+        const float sw = (si <= sMaxIdx)
+            ? (sTbl[si] + (ss - static_cast<float>(si)) * (sTbl[si + 1] - sTbl[si]))
+            : 0.0f;
+
+        const float w = kw * sw;
         weightSum += w;
 
         const int64_t samplePos = readIndex + static_cast<int64_t>(k);
@@ -375,15 +431,15 @@ void RePitchEngine::synthesizeSampleDynamicAA(float* const* outputChannels, int 
         {
             const size_t slot = static_cast<size_t>(samplePos & ringMask);
             for (int ch = 0; ch < numChannels; ++ch)
-                accum[ch] += w * static_cast<double>(ringBuffers[static_cast<size_t>(ch)][slot]);
+                accum[ch] += w * ringBuffers[static_cast<size_t>(ch)][slot];
         }
     }
 
-    const double invNorm = (std::abs(weightSum) > 1e-12) ? (1.0 / weightSum) : 1.0;
+    const float invNorm = (std::abs(weightSum) > 1e-9f) ? (1.0f / weightSum) : 1.0f;
     for (int ch = 0; ch < numChannels; ++ch)
     {
         if (outputChannels[ch] != nullptr)
-            outputChannels[ch][outIndex] = static_cast<float>(accum[ch] * invNorm);
+            outputChannels[ch][outIndex] = accum[ch] * invNorm;
     }
 }
 

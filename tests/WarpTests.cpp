@@ -1,11 +1,15 @@
+#include "WarpBenchAndSamples.h"
 #include "engine/AudioEngine.h"
 #include "model/ProjectSerializer.h"
+#include "services/ExportService.h"
+#include "services/PreferencesManager.h"
 #include "warp/AudioQuantizer.h"
 #include "warp/BeatsEngine.h"
 #include "warp/ClipWarpPlayer.h"
 #include "warp/IStretchEngine.h"
 #include "warp/RePitchEngine.h"
 #include "warp/SpectralEngine.h"
+#include "warp/StretchCache.h"
 #include "warp/TempoMap.h"
 #include "warp/TextureEngine.h"
 #include "warp/TonesEngine.h"
@@ -2328,6 +2332,576 @@ void runPhase6IntegrationTests()
     }
 }
 
+void runPhase7CacheAndQualityTests()
+{
+    const juce::File tempRoot = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getChildFile("sluga_phase7_tests_" + juce::String::toHexString(juce::Random::getSystemRandom().nextInt64()));
+    tempRoot.createDirectory();
+
+    struct TempDirCleanup
+    {
+        juce::File dir;
+        ~TempDirCleanup() { dir.deleteRecursively(); }
+    } cleanup { tempRoot };
+
+    // Helper: create a clean 2-beat stereo drum/tonal clip at 48 kHz
+    auto makeClipBuffer = [](double sr, double sec, double freqHz, bool addTransients) {
+        const int n = static_cast<int>(std::llround(sr * sec));
+        auto buf = std::make_shared<juce::AudioBuffer<float>>(2, n);
+        buf->clear();
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = static_cast<double>(i) / sr;
+            float v = 0.25f * static_cast<float>(std::sin(kTwoPi * freqHz * t));
+            if (addTransients)
+            {
+                const double beatPhase = std::fmod(t, 0.5); // 120 BPM quarter notes
+                if (beatPhase < 0.015)
+                    v += 0.65f * static_cast<float>(std::exp(-beatPhase * 220.0) * std::sin(kTwoPi * 1800.0 * beatPhase));
+            }
+            buf->setSample(0, i, v);
+            buf->setSample(1, i, v * 0.92f);
+        }
+        return buf;
+    };
+
+    // 1. StretchCacheKey determinism & sensitivity across all key dimensions
+    {
+        constexpr double kSr = 48000.0;
+        auto bufA = makeClipBuffer(kSr, 1.0, 220.0, true);
+        auto bufB = std::make_shared<juce::AudioBuffer<float>>();
+        bufB->makeCopyOf(*bufA);
+        bufB->setSample(0, 1234, bufB->getSample(0, 1234) + 0.05f);
+
+        TempoMap tm120;
+        tm120.setConstantBpm(120.0);
+        TempoMap tm135;
+        tm135.setConstantBpm(135.0);
+
+        ClipWarpConfig base;
+        base.sourceBuffer = bufA;
+        base.sourceSampleRate = kSr;
+        base.warpMap.initializeLinear(bufA->getNumSamples(), kSr, 120.0, 0.0, true);
+        base.params.mode = WarpMode::ComplexPro;
+        base.params.resolvedAutoMode = WarpMode::ComplexPro;
+        base.params.pitchSemitones = 0.0;
+        base.params.formantsPercent = 100.0f;
+        base.tempoMode = TrackTempoMode::Timestretch;
+        base.warpEnabled = true;
+        base.startBeat = 0.0;
+        base.lengthBeats = 2.0;
+        base.loopLengthBeats = 2.0;
+        base.sourceBpm = 120.0;
+
+        const auto kBase1 = StretchCacheKey::compute(base, tm120, kSr);
+        const auto kBase2 = StretchCacheKey::compute(base, tm120, kSr);
+
+        ClipWarpConfig diffSrc = base;
+        diffSrc.sourceBuffer = bufB;
+
+        ClipWarpConfig diffMap = base;
+        diffMap.warpMap.addMarker(24000, 1.12, false);
+
+        ClipWarpConfig diffMode = base;
+        diffMode.params.mode = WarpMode::Tones;
+        diffMode.params.resolvedAutoMode = WarpMode::Tones;
+
+        ClipWarpConfig diffPitch = base;
+        diffPitch.params.pitchSemitones = 3.0;
+
+        ClipWarpConfig diffFormant = base;
+        diffFormant.params.formantsPercent = 50.0f;
+
+        const auto kDiffSrc = StretchCacheKey::compute(diffSrc, tm120, kSr);
+        const auto kDiffMap = StretchCacheKey::compute(diffMap, tm120, kSr);
+        const auto kDiffMode = StretchCacheKey::compute(diffMode, tm120, kSr);
+        const auto kDiffPitch = StretchCacheKey::compute(diffPitch, tm120, kSr);
+        const auto kDiffFormant = StretchCacheKey::compute(diffFormant, tm120, kSr);
+        const auto kDiffTempo = StretchCacheKey::compute(base, tm135, kSr);
+        const auto kDiffSr = StretchCacheKey::compute(base, tm120, 96000.0);
+
+        const bool ok = kBase1.isValid() && kBase1 == kBase2
+            && kBase1.toHexString().length() == 32
+            && kBase1 != kDiffSrc
+            && kBase1 != kDiffMap
+            && kBase1 != kDiffMode
+            && kBase1 != kDiffPitch
+            && kBase1 != kDiffFormant
+            && kBase1 != kDiffTempo
+            && kBase1 != kDiffSr;
+        check(ok, "StretchCacheKey: deterministic 128-bit hash sensitive to source, WarpMap, mode, params, tempo & SR");
+    }
+
+    // 2. StretchCache background HQ render, atomic disk persistence, reload & corruption recovery
+    {
+        constexpr double kSr = 48000.0;
+        const juce::File cacheDir = tempRoot.getChildFile("cache_persist");
+        auto srcBuf = makeClipBuffer(kSr, 1.0, 440.0, false);
+
+        TempoMap tm;
+        tm.setConstantBpm(144.0); // 120 -> 144 BPM stretch
+
+        ClipWarpConfig cfg;
+        cfg.sourceBuffer = srcBuf;
+        cfg.sourceSampleRate = kSr;
+        cfg.warpMap.initializeLinear(srcBuf->getNumSamples(), kSr, 120.0, 0.0, true);
+        cfg.params.mode = WarpMode::Complex;
+        cfg.params.resolvedAutoMode = WarpMode::Complex;
+        cfg.params.pitchSemitones = 2.0;
+        cfg.tempoMode = TrackTempoMode::Timestretch;
+        cfg.warpEnabled = true;
+        cfg.startBeat = 0.0;
+        cfg.lengthBeats = 2.0;
+        cfg.loopLengthBeats = 2.0;
+        cfg.sourceBpm = 120.0;
+        cfg.configHash = 0x12345678ULL;
+
+        std::shared_ptr<const juce::AudioBuffer<float>> firstBuf;
+        StretchCacheKey renderedKey;
+        {
+            StretchCache cache1(cacheDir, 64ULL * 1024ULL * 1024ULL, 2);
+            StretchCacheRequest req;
+            req.ownerTag = "slot0";
+            req.clipConfig = cfg;
+            req.tempoMap = tm;
+            req.outputSampleRate = kSr;
+            req.playerConfigHash = cfg.configHash;
+            req.onReady = [&](std::shared_ptr<const juce::AudioBuffer<float>> b, double, uint64_t, StretchCacheKey k) {
+                firstBuf = std::move(b);
+                renderedKey = k;
+            };
+            cache1.requestRender(req);
+            const bool done = cache1.waitForAllJobs(10000);
+            const auto st1 = cache1.getStats();
+            check(done && firstBuf != nullptr && firstBuf->getNumSamples() > 30000
+                  && st1.completedRenders == 1 && st1.diskFileCount == 1,
+                  "StretchCache: background HQ render completes & persists .scache file to disk");
+        }
+
+        // Second fresh StretchCache instance must hit disk cache with bit-exact float audio
+        {
+            StretchCache cache2(cacheDir, 64ULL * 1024ULL * 1024ULL, 2);
+            std::shared_ptr<const juce::AudioBuffer<float>> diskBuf;
+            StretchCacheRequest req;
+            req.ownerTag = "slot0";
+            req.clipConfig = cfg;
+            req.tempoMap = tm;
+            req.outputSampleRate = kSr;
+            req.playerConfigHash = cfg.configHash;
+            req.onReady = [&](std::shared_ptr<const juce::AudioBuffer<float>> b, double, uint64_t, StretchCacheKey) {
+                diskBuf = std::move(b);
+            };
+            cache2.requestRender(req);
+            const bool done = cache2.waitForAllJobs(5000);
+            const auto st2 = cache2.getStats();
+
+            bool bitExact = done && diskBuf != nullptr && firstBuf != nullptr
+                && diskBuf->getNumChannels() == firstBuf->getNumChannels()
+                && diskBuf->getNumSamples() == firstBuf->getNumSamples();
+            if (bitExact)
+            {
+                for (int ch = 0; ch < firstBuf->getNumChannels(); ++ch)
+                {
+                    const float* a = firstBuf->getReadPointer(ch);
+                    const float* b = diskBuf->getReadPointer(ch);
+                    for (int i = 0; i < firstBuf->getNumSamples(); ++i)
+                    {
+                        if (a[i] != b[i])
+                        {
+                            bitExact = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Corrupt 1 byte of the disk file and verify lookupDisk rejects & deletes it
+            const juce::File diskFile = cacheDir.getChildFile(renderedKey.toHexString() + ".scache");
+            juce::MemoryBlock raw;
+            diskFile.loadFileAsData(raw);
+            if (raw.getSize() > 100)
+            {
+                auto* bytes = static_cast<uint8_t*>(raw.getData());
+                bytes[raw.getSize() / 2] ^= 0x5Au;
+                diskFile.replaceWithData(raw.getData(), raw.getSize());
+            }
+            double outSr = 0.0;
+            const auto corruptLookup = cache2.lookupDisk(renderedKey, outSr);
+
+            check(bitExact && st2.diskHits == 1 && st2.completedRenders == 0
+                  && corruptLookup == nullptr && !diskFile.existsAsFile(),
+                  "StretchCache: warm disk cache reload is bit-exact & corrupted files are rejected by checksum");
+        }
+    }
+
+    // 3. StretchCache configurable max disk size & LRU eviction
+    {
+        constexpr double kSr = 48000.0;
+        const juce::File cacheDir = tempRoot.getChildFile("cache_lru");
+        // Each 0.25s stereo 48kHz 32-bit float file is ~96 KB; cap at 220 KB -> holds max 2 entries
+        StretchCache cache(cacheDir, 220ULL * 1024ULL, 1);
+
+        TempoMap tm;
+        tm.setConstantBpm(120.0);
+
+        std::vector<StretchCacheKey> keys;
+        for (int idx = 0; idx < 4; ++idx)
+        {
+            auto buf = makeClipBuffer(kSr, 0.25, 220.0 + idx * 55.0, false);
+            ClipWarpConfig cfg;
+            cfg.sourceBuffer = buf;
+            cfg.sourceSampleRate = kSr;
+            cfg.warpMap.initializeLinear(buf->getNumSamples(), kSr, 120.0, 0.0, true);
+            cfg.params.mode = WarpMode::RePitch;
+            cfg.params.resolvedAutoMode = WarpMode::RePitch;
+            cfg.tempoMode = TrackTempoMode::Timestretch;
+            cfg.warpEnabled = true;
+            cfg.startBeat = 0.0;
+            cfg.lengthBeats = 0.5;
+            cfg.loopLengthBeats = 0.5;
+            cfg.sourceBpm = 120.0;
+
+            StretchCacheRequest req;
+            req.ownerTag = "lru_" + juce::String(idx);
+            req.clipConfig = cfg;
+            req.tempoMap = tm;
+            req.outputSampleRate = kSr;
+            const auto k = cache.requestRender(req);
+            cache.waitForAllJobs(5000);
+            keys.push_back(k);
+            juce::Thread::sleep(25); // Distinct file timestamps for deterministic LRU order
+        }
+
+        const auto st = cache.getStats();
+        const bool oldestEvicted = !cacheDir.getChildFile(keys[0].toHexString() + ".scache").existsAsFile();
+        const bool newestKept = cacheDir.getChildFile(keys[3].toHexString() + ".scache").existsAsFile();
+        check(st.diskBytesUsed <= st.maxDiskBytes && st.diskFileCount <= 2 && oldestEvicted && newestKept,
+              "StretchCache: enforces maxDiskSizeBytes via LRU eviction",
+              "diskUsed=" + std::to_string(st.diskBytesUsed) + ", max=" + std::to_string(st.maxDiskBytes));
+    }
+
+    // 4. AudioEngine end-to-end background HQ StretchCache crossfade + live edit invalidation
+    {
+        constexpr double kSr = 48000.0;
+        AudioEngine engine(true);
+        engine.setStretchCacheDirectory(tempRoot.getChildFile("engine_cache"));
+        engine.prepareOffline(kSr, 256, StretchQualityMode::RealTime);
+
+        Project proj = Project::createEmptyProject();
+        proj.title = "Cache Crossfade Test";
+        proj.sampleRate = kSr;
+        proj.bitDepth = 24;
+        proj.bpm = 140.0;
+        proj.tempoMap = { { 0.0, 140.0, false } };
+        proj.tracks.clear();
+
+        Track tr;
+        tr.id = "tr_hq";
+        tr.name = "Warped Lead";
+        tr.type = TrackType::Audio;
+        tr.tempoMode = TrackTempoMode::Timestretch;
+
+        Clip clip;
+        clip.id = "clip_hq";
+        clip.name = "Lead 120";
+        clip.type = ClipType::Audio;
+        clip.startBeat = 0.0;
+        clip.lengthBeats = 4.0;
+        clip.loopLengthBeats = 4.0;
+        clip.warpEnabled = true;
+        clip.sourceBpm = 120.0;
+        clip.audio.buffer = makeClipBuffer(kSr, 2.0, 330.0, false);
+        clip.audio.sampleRate = kSr;
+        clip.warpParams.mode = WarpMode::ComplexPro;
+        clip.warpParams.resolvedAutoMode = WarpMode::ComplexPro;
+        clip.warpParams.pitchSemitones = 2.0;
+        clip.warpMap.initializeLinear(clip.audio.buffer->getNumSamples(), kSr, 120.0, 0.0, true);
+        tr.arrangementClips.push_back(clip);
+        proj.tracks.push_back(tr);
+
+        engine.setProject(proj, false, true);
+        engine.setPlayheadBeat(0.0);
+        engine.play();
+
+        juce::AudioBuffer<float> blk(2, 256);
+        float* ptrs[2] = { blk.getWritePointer(0), blk.getWritePointer(1) };
+
+        // Render initial blocks (may start RT), then wait for background HQ cache and render crossfade blocks
+        bool finiteAll = true;
+        for (int b = 0; b < 8; ++b)
+        {
+            blk.clear();
+            engine.renderBlock(nullptr, 0, ptrs, 2, 256, true);
+        }
+        const bool jobsDone = engine.getStretchCache().waitForAllJobs(10000);
+        double maxStepDuringSwitch = 0.0;
+        float prevL = 0.0f;
+        for (int b = 0; b < 16; ++b)
+        {
+            blk.clear();
+            engine.renderBlock(nullptr, 0, ptrs, 2, 256, true);
+            for (int s = 0; s < 256; ++s)
+            {
+                const float l = blk.getSample(0, s);
+                if (!std::isfinite(l) || !std::isfinite(blk.getSample(1, s)))
+                    finiteAll = false;
+                if (b > 0 || s > 0)
+                    maxStepDuringSwitch = std::max(maxStepDuringSwitch, static_cast<double>(std::abs(l - prevL)));
+                prevL = l;
+            }
+        }
+        const bool usingHqAfterWarmup = engine.isClipUsingHqCache(0, false, 0);
+
+        // Live slider edit must invalidate stale HQ cache cleanly, then re-render new HQ cache
+        WarpParameters edited = clip.warpParams;
+        edited.pitchSemitones = -3.0;
+        engine.updateClipWarpParametersRealtime(0, false, 0, edited, 120.0);
+        blk.clear();
+        engine.renderBlock(nullptr, 0, ptrs, 2, 256, true);
+        const bool droppedToRtOnEdit = !engine.isClipUsingHqCache(0, false, 0);
+
+        const bool refreshDone = engine.getStretchCache().waitForAllJobs(10000);
+        for (int b = 0; b < 6; ++b)
+        {
+            blk.clear();
+            engine.renderBlock(nullptr, 0, ptrs, 2, 256, true);
+        }
+        const bool restoredHqAfterEdit = engine.isClipUsingHqCache(0, false, 0);
+
+        check(jobsDone && refreshDone && finiteAll && usingHqAfterWarmup && droppedToRtOnEdit
+              && restoredHqAfterEdit && maxStepDuringSwitch < 0.85,
+              "AudioEngine + StretchCache: seamless RT->HQ crossfade, instant HQ->RT edit invalidation & background refresh");
+    }
+
+    // 5. ExportService always uses HighQualityOffline across Mixdown, Range & Stems + exact TempoMap duration
+    {
+        constexpr double kSr = 48000.0;
+        AudioEngine engine(false);
+        engine.prepareOffline(kSr, 512, StretchQualityMode::RealTime);
+
+        Project proj = Project::createEmptyProject();
+        proj.title = "HQ Export Test";
+        proj.sampleRate = kSr;
+        proj.bitDepth = 24;
+        proj.bpm = 120.0;
+        // Ramped tempo map from 120 BPM (beat 0) to 180 BPM (beat 4):
+        // Exact analytical duration = 4 * 60 / (180 - 120) * ln(180/120) = 4 * ln(1.5) = 1.62186043 s
+        proj.tempoMap = {
+            { 0.0, 120.0, true },
+            { 4.0, 180.0, false }
+        };
+        proj.loopStartBeat = 0.0;
+        proj.loopEndBeat = 4.0;
+        proj.tracks.clear();
+
+        Track tr;
+        tr.id = "tr_exp";
+        tr.name = "Warped Stem";
+        tr.type = TrackType::Audio;
+        tr.tempoMode = TrackTempoMode::Timestretch;
+
+        Clip clip;
+        clip.id = "clip_exp";
+        clip.name = "Loop";
+        clip.type = ClipType::Audio;
+        clip.startBeat = 0.0;
+        clip.lengthBeats = 4.0;
+        clip.loopLengthBeats = 4.0;
+        clip.warpEnabled = true;
+        clip.sourceBpm = 120.0;
+        clip.audio.buffer = makeClipBuffer(kSr, 2.0, 261.63, true);
+        clip.audio.sampleRate = kSr;
+        clip.warpParams.mode = WarpMode::ComplexPro;
+        clip.warpParams.resolvedAutoMode = WarpMode::ComplexPro;
+        clip.warpParams.pitchSemitones = 3.0;
+        clip.warpMap.initializeLinear(clip.audio.buffer->getNumSamples(), kSr, 120.0, 0.0, true);
+        tr.arrangementClips.push_back(clip);
+        proj.tracks.push_back(tr);
+
+        engine.setProject(proj, false, true);
+
+        PreferencesManager prefs(tempRoot.getChildFile("prefs.json"));
+        ExportService exporter(engine, prefs);
+
+        const juce::File mixWav = tempRoot.getChildFile("hq_mix.wav");
+        ExportAudioOptions opts;
+        opts.format = ExportAudioFormat::Wav;
+        opts.scope = ExportScope::LoopOrRange;
+        opts.destinationFileOrFolder = mixWav;
+        opts.sampleRate = kSr;
+        opts.bitDepth = 24;
+        opts.tailSeconds = 0.0;
+        opts.realTimeRender = false;
+
+        std::atomic<bool> cancel { false };
+        const auto resMix = exporter.runExportSync(opts, cancel);
+
+        const juce::File stemsDir = tempRoot.getChildFile("stems_out");
+        ExportAudioOptions stemOpts = opts;
+        stemOpts.scope = ExportScope::StemsIndividualTracks;
+        stemOpts.destinationFileOrFolder = stemsDir;
+        const auto resStems = exporter.runExportSync(stemOpts, cancel);
+
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(mixWav));
+        const double expectedSec = 4.0 * std::log(1.5); // ~1.62186 s
+        const int64_t expectedSamples = static_cast<int64_t>(std::llround(expectedSec * kSr));
+        bool hasAudio = false;
+        int64_t actualSamples = 0;
+        if (reader)
+        {
+            actualSamples = reader->lengthInSamples;
+            juce::AudioBuffer<float> readBuf(static_cast<int>(reader->numChannels), static_cast<int>(reader->lengthInSamples));
+            reader->read(&readBuf, 0, static_cast<int>(reader->lengthInSamples), 0, true, true);
+            hasAudio = readBuf.getRMSLevel(0, 0, readBuf.getNumSamples()) > 0.02f;
+        }
+
+        check(resMix.ok && resMix.usedWarpQuality == StretchQualityMode::HighQualityOffline
+              && resStems.ok && resStems.filesWritten == 1
+              && resStems.usedWarpQuality == StretchQualityMode::HighQualityOffline
+              && hasAudio && std::abs(actualSamples - expectedSamples) <= 2,
+              "ExportService: forces HighQualityOffline across Mixdown/Range/Stems & matches TempoMap ramp duration",
+              "actual=" + std::to_string(actualSamples) + ", expected=" + std::to_string(expectedSamples));
+    }
+
+    // 6. 10-Minute Zero-Drift Verification (600 s @ 48 kHz = 28,800,000 samples)
+    {
+        constexpr double kSr = 48000.0;
+        constexpr double kTargetMinutes = 10.0;
+        constexpr double kTotalSeconds = kTargetMinutes * 60.0; // 600.0 s
+        constexpr int64_t kTotalSamples = static_cast<int64_t>(kTotalSeconds * kSr); // 28,800,000
+
+        // 6A: Sample-anchored AudioEngine transport across 225,000 blocks of 128 samples (non-power-of-2 BPM = 137.0)
+        AudioEngine driftEngine(false);
+        Project empty = Project::createEmptyProject();
+        empty.title = "Drift Check";
+        empty.sampleRate = kSr;
+        empty.bitDepth = 24;
+        empty.bpm = 137.0;
+        empty.tempoMap = { { 0.0, 137.0, false } };
+        empty.loopEnabled = false;
+        empty.metronomeEnabled = false;
+        empty.tracks.clear();
+        driftEngine.setProject(empty, false, true);
+        driftEngine.prepareOffline(kSr, 128, StretchQualityMode::RealTime);
+        driftEngine.setPlayheadBeat(0.0);
+        driftEngine.play();
+
+        std::array<float, 128> dummyL {}, dummyR {};
+        float* dPtrs[2] = { dummyL.data(), dummyR.data() };
+        constexpr int kTransportBlocks = static_cast<int>(kTotalSamples / 128);
+        for (int b = 0; b < kTransportBlocks; ++b)
+            driftEngine.renderBlock(nullptr, 0, dPtrs, 2, 128, true);
+
+        const double expectedBeats = (kTotalSeconds / 60.0) * 137.0; // 1370.0 beats exact
+        const double transportBeatErr = std::abs(driftEngine.getPlayheadBeat() - expectedBeats);
+
+        // 6B: Continuous 10-minute warped ClipWarpPlayer playback (120 BPM transient loop -> 137 BPM)
+        // Measure transient onset alignment at minute 10 vs exact beat grid (must stay <= 1.0 ms!)
+        auto clickLoop = std::make_shared<juce::AudioBuffer<float>>(2, static_cast<int>(kSr * 0.5)); // 1 beat @ 120 BPM
+        clickLoop->clear();
+        for (int i = 0; i < 64; ++i)
+        {
+            const float env = std::exp(-static_cast<float>(i) / 14.0f);
+            const float v = 0.9f * env * std::sin(static_cast<float>(kTwoPi * 2400.0 * i / kSr));
+            clickLoop->setSample(0, i, v);
+            clickLoop->setSample(1, i, v);
+        }
+
+        TempoMap tm137;
+        tm137.setConstantBpm(137.0);
+
+        ClipWarpConfig cfg;
+        cfg.sourceBuffer = clickLoop;
+        cfg.sourceSampleRate = kSr;
+        cfg.warpMap.initializeLinear(clickLoop->getNumSamples(), kSr, 120.0, 0.0, true);
+        cfg.params.mode = WarpMode::Beats;
+        cfg.params.resolvedAutoMode = WarpMode::Beats;
+        cfg.params.beatsPreserve = BeatsPreserve::Transients;
+        cfg.params.beatsLoopMode = BeatsLoopMode::Off;
+        cfg.tempoMode = TrackTempoMode::Timestretch;
+        cfg.warpEnabled = true;
+        cfg.startBeat = 0.0;
+        cfg.lengthBeats = 1500.0;
+        cfg.loopLengthBeats = 1.0;
+        cfg.looping = true;
+        cfg.sourceBpm = 120.0;
+        cfg.transientSamples = { 0 };
+
+        ClipWarpPlayer player;
+        player.prepare(kSr, 512, StretchQualityMode::RealTime);
+        player.publishConfig(cfg);
+
+        constexpr int kBlock = 512;
+        constexpr int kBlocks10Min = static_cast<int>(kTotalSamples / kBlock);
+        // Capture last 1.0 second (48,000 samples around minute 10) to measure transient peak position
+        constexpr int kTailCaptureBlocks = 96; // 49,152 samples (~1.024 s)
+        const int captureStartBlock = kBlocks10Min - kTailCaptureBlocks;
+        const int64_t captureStartSample = static_cast<int64_t>(captureStartBlock) * kBlock;
+        std::vector<float> tailL(static_cast<size_t>(kTailCaptureBlocks * kBlock), 0.0f);
+        std::array<float, kBlock> blkL {}, blkR {};
+
+        for (int b = 0; b < kBlocks10Min; ++b)
+        {
+            blkL.fill(0.0f);
+            blkR.fill(0.0f);
+            const double sec = static_cast<double>(static_cast<int64_t>(b) * kBlock) / kSr;
+            const double beat = tm137.secondsToBeat(sec);
+            player.renderBlock(blkL.data(), blkR.data(), kBlock, beat, tm137, false);
+            if (b >= captureStartBlock)
+            {
+                const size_t dstOff = static_cast<size_t>((b - captureStartBlock) * kBlock);
+                std::copy(blkL.begin(), blkL.end(), tailL.begin() + static_cast<ptrdiff_t>(dstOff));
+            }
+        }
+
+        // Check onset of beat 1369 (at ~599.562 s, right near the 10-minute mark!)
+        const double targetBeatSec = tm137.beatToSeconds(1369.0);
+        const int64_t expectedGlobalSample = static_cast<int64_t>(std::llround(targetBeatSec * kSr));
+        const int localExpected = static_cast<int>(expectedGlobalSample - captureStartSample);
+
+        // Search +/- 20 ms around expected beat 1369 for peak transient onset
+        const int win = static_cast<int>(kSr * 0.020);
+        int bestIdx = localExpected;
+        float bestAbs = 0.0f;
+        for (int idx = std::max(0, localExpected - win); idx < std::min(static_cast<int>(tailL.size()), localExpected + win); ++idx)
+        {
+            const float a = std::abs(tailL[static_cast<size_t>(idx)]);
+            if (a > bestAbs)
+            {
+                bestAbs = a;
+                bestIdx = idx;
+            }
+        }
+        // Walk back from peak to first sample >= 20% peak (true attack onset)
+        int onsetIdx = bestIdx;
+        while (onsetIdx > std::max(0, bestIdx - 48) && std::abs(tailL[static_cast<size_t>(onsetIdx - 1)]) > bestAbs * 0.2f)
+            --onsetIdx;
+
+        const double driftMsAt10Min = std::abs(static_cast<double>(onsetIdx - localExpected)) * 1000.0 / kSr;
+        check(transportBeatErr < 1e-6 && bestAbs > 0.2f && driftMsAt10Min <= 1.0,
+              "10-Minute Continuous Playback (600s @ 48kHz / 137 BPM): zero cumulative transport & warp drift (<= 1.0 ms)",
+              "transportBeatErr=" + std::to_string(transportBeatErr)
+                  + ", onsetDriftMs=" + std::to_string(driftMsAt10Min)
+                  + ", bestAbs=" + std::to_string(bestAbs)
+                  + ", localExpected=" + std::to_string(localExpected));
+    }
+
+    // 7. WAV Evaluation Sample Generator sanity check (quick mode: 5 stems x orig + 0.5x/2x + -12/+12 st)
+    {
+        const juce::File sampleDir = tempRoot.getChildFile("quick_eval_samples");
+        const bool genOk = generateWarpEvalSamples(sampleDir, true, false);
+        const bool hasManifest = sampleDir.getChildFile("manifest.json").existsAsFile();
+        const bool hasDrums2x = sampleDir.getChildFile("drums/stretch_2.00x.wav").existsAsFile();
+        const bool hasVocalPitch = sampleDir.getChildFile("vocal/pitch_+12st.wav").existsAsFile();
+        const bool hasMixHalf = sampleDir.getChildFile("full_mix/stretch_0.50x.wav").existsAsFile();
+
+        check(genOk && hasManifest && hasDrums2x && hasVocalPitch && hasMixHalf,
+              "WarpEvalSamples: generates valid 24-bit stereo WAV evaluation stems & manifest.json");
+    }
+}
+
 } // namespace
 
 namespace sluga
@@ -2335,7 +2909,7 @@ namespace sluga
 int runWarpTests()
 {
     gFailures = 0;
-    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4, 5 & 6) ===\n";
+    std::cout << "=== Running Sluga DAW Warp Unit Tests (Phases 2, 3, 4, 5, 6 & 7) ===\n";
     runTempoMapTests();
     runWarpMapTests();
     runRePitchEngineTests();
@@ -2344,6 +2918,7 @@ int runWarpTests()
     runSpectralEngineTests();
     runTonesAndTextureTests();
     runPhase6IntegrationTests();
+    runPhase7CacheAndQualityTests();
     std::cout << "=== Finished: " << (gFailures == 0 ? "ALL WARP TESTS PASSED" : (std::to_string(gFailures) + " FAILED")) << " ===\n";
     return gFailures == 0 ? 0 : 1;
 }

@@ -78,6 +78,8 @@ bool createTestSineWav(const juce::File& file, double sampleRate, double seconds
 }
 } // namespace
 
+#include "WarpBenchAndSamples.h"
+
 namespace sluga
 {
 int runWarpTests();
@@ -89,6 +91,8 @@ int main(int argc, char** argv)
 
     bool runCore = true;
     bool runWarp = true;
+    bool runBench = false;
+    juce::String genSamplesDir;
     for (int i = 1; i < argc; ++i)
     {
         const juce::String arg(argv[i]);
@@ -102,7 +106,31 @@ int main(int argc, char** argv)
             runCore = true;
             runWarp = false;
         }
+        else if (arg == "--bench")
+        {
+            runCore = false;
+            runWarp = false;
+            runBench = true;
+        }
+        else if (arg == "--gen-samples" && i + 1 < argc)
+        {
+            runCore = false;
+            runWarp = false;
+            genSamplesDir = juce::String(argv[++i]);
+        }
     }
+
+    if (runBench)
+    {
+        const auto rep = sluga::runWarpCpuBenchmark(true);
+        for (const auto& r : rep.rows)
+            if (!r.allFinite)
+                return 1;
+        return 0;
+    }
+
+    if (genSamplesDir.isNotEmpty())
+        return sluga::generateWarpEvalSamples(juce::File(genSamplesDir), false, true) ? 0 : 1;
 
     if (!runCore && runWarp)
         return sluga::runWarpTests();

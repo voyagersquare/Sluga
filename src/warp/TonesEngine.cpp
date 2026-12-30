@@ -61,6 +61,7 @@ void TonesEngine::prepare(double sr, int maxBlock, int channels, StretchQualityM
 
     olaBuffer.assign(static_cast<size_t>(numChannels), std::vector<float>(static_cast<size_t>(maxHalfGrainSamples), 0.0f));
     prevOverlapTemplate.assign(static_cast<size_t>(maxHalfGrainSamples), 0.0f);
+    wsolaSearchLinear.assign(static_cast<size_t>(maxSearchRadiusSamples * 2 + maxHalfGrainSamples + 64), 0.0f);
 
     const int minFifo = maxHalfGrainSamples * 4 + maxBlockSize * 4 + 2048;
     outFifoCapacity = nextPowerOfTwo(minFifo);
@@ -132,6 +133,7 @@ void TonesEngine::reset() noexcept
     lastDetectedPeriodSamples = 0.0;
     lastDetectedPitchHz = 0.0;
     lastFrameVoiced = false;
+    yinGrainCounter = 0;
 
     currentWsolaRatio = targetWsolaRatio;
     virtualAnalysisPos = 0.0;
@@ -457,13 +459,11 @@ double TonesEngine::findBestOverlapOffset(double idealPos, int overlapLen, int s
         return 0.0;
 
     // Reference template energy check
-    double refEnergy = 0.0;
+    const float* refPtr = prevOverlapTemplate.data();
+    float refEnergy = 0.0f;
     for (int i = 0; i < overlapLen; ++i)
-    {
-        const double r = static_cast<double>(prevOverlapTemplate[static_cast<size_t>(i)]);
-        refEnergy += r * r;
-    }
-    if (refEnergy < 1e-10)
+        refEnergy += refPtr[i] * refPtr[i];
+    if (refEnergy < 1e-10f)
         return 0.0;
 
     const int64_t oldest = std::max<int64_t>(0, ringWritePos - ringCapacity + 4);
@@ -478,51 +478,114 @@ double TonesEngine::findBestOverlapOffset(double idealPos, int overlapLen, int s
     if (minLag > maxLag)
         return 0.0;
 
-    const bool hq = (qualityMode == StretchQualityMode::HighQualityOffline);
-    const int coarseLagStep = hq ? 1 : 2;
-    const int coarseSampleStep = hq ? 1 : ((overlapLen > 1024) ? 4 : 2);
+    // Linearize the candidate ring slice once so inner dot products are branch-free & SIMD vectorizable
+    const int spanLen = (maxLag - minLag) + overlapLen;
+    if (spanLen > static_cast<int>(wsolaSearchLinear.size()))
+        return 0.0;
 
-    auto evalCorr = [&](int lag, int sampleStep) noexcept -> double
+    const int64_t copyStart = basePos + minLag;
+    const int ringStart = static_cast<int>(copyStart & ringMask);
+    const int firstChunk = std::min(spanLen, ringCapacity - ringStart);
+    std::memcpy(wsolaSearchLinear.data(),
+                ringMonoBuffer.data() + ringStart,
+                static_cast<size_t>(firstChunk) * sizeof(float));
+    if (firstChunk < spanLen)
     {
-        double dot = 0.0;
-        double candE = 0.0;
-        const int64_t start = basePos + lag;
-        for (int i = 0; i < overlapLen; i += sampleStep)
+        std::memcpy(wsolaSearchLinear.data() + firstChunk,
+                    ringMonoBuffer.data(),
+                    static_cast<size_t>(spanLen - firstChunk) * sizeof(float));
+    }
+
+    const float* linPtr = wsolaSearchLinear.data();
+    const bool hq = (qualityMode == StretchQualityMode::HighQualityOffline);
+
+    auto evalCorrStride1 = [&](int lag) noexcept -> float
+    {
+        const float* cand = linPtr + (lag - minLag);
+        float dot = 0.0f;
+        float candE = 0.0f;
+        for (int i = 0; i < overlapLen; ++i)
         {
-            const double r = static_cast<double>(prevOverlapTemplate[static_cast<size_t>(i)]);
-            const double c = static_cast<double>(ringMonoBuffer[static_cast<size_t>((start + i) & ringMask)]);
+            const float r = refPtr[i];
+            const float c = cand[i];
             dot += r * c;
             candE += c * c;
         }
-        const double denom = std::sqrt(refEnergy / static_cast<double>(sampleStep) * candE) + 1e-10;
-        return dot / denom;
+        return dot / (std::sqrt(refEnergy * candE) + 1e-10f);
     };
 
-    // Coarse search
-    int bestCoarseLag = std::clamp(0, minLag, maxLag);
-    double bestCoarseScore = -1.0e9;
-    for (int lag = minLag; lag <= maxLag; lag += coarseLagStep)
+    auto evalCorrStrided = [&](int lag, int step) noexcept -> float
     {
-        const double score = evalCorr(lag, coarseSampleStep);
-        if (score > bestCoarseScore)
+        const float* cand = linPtr + (lag - minLag);
+        float dot = 0.0f;
+        float candE = 0.0f;
+        for (int i = 0; i < overlapLen; i += step)
         {
-            bestCoarseScore = score;
-            bestCoarseLag = lag;
+            const float r = refPtr[i];
+            const float c = cand[i];
+            dot += r * c;
+            candE += c * c;
+        }
+        return dot / (std::sqrt((refEnergy / static_cast<float>(step)) * candE) + 1e-10f);
+    };
+
+    int bestLag = std::clamp(0, minLag, maxLag);
+    float bestScore = -1.0e9f;
+
+    if (hq)
+    {
+        for (int lag = minLag; lag <= maxLag; ++lag)
+        {
+            const float score = evalCorrStride1(lag);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestLag = lag;
+            }
         }
     }
-
-    // Exact stride-1 refinement around bestCoarseLag
-    const int fineMin = std::max(minLag, bestCoarseLag - 3);
-    const int fineMax = std::min(maxLag, bestCoarseLag + 3);
-    int bestLag = bestCoarseLag;
-    double bestScore = -1.0e9;
-    for (int lag = fineMin; lag <= fineMax; ++lag)
+    else
     {
-        const double score = evalCorr(lag, 1);
-        if (score > bestScore)
+        // Fast 3-stage coarse -> medium -> fine search in RT mode (preserves exact stride-1 peak & sub-sample accuracy)
+        const int coarseLagStep = (searchRadius > 180) ? 6 : 4;
+        const int coarseSampleStep = (overlapLen > 480) ? 4 : 2;
+
+        int bestCoarseLag = bestLag;
+        float bestCoarseScore = -1.0e9f;
+        for (int lag = minLag; lag <= maxLag; lag += coarseLagStep)
         {
-            bestScore = score;
-            bestLag = lag;
+            const float score = evalCorrStrided(lag, coarseSampleStep);
+            if (score > bestCoarseScore)
+            {
+                bestCoarseScore = score;
+                bestCoarseLag = lag;
+            }
+        }
+
+        const int medMin = std::max(minLag, bestCoarseLag - coarseLagStep);
+        const int medMax = std::min(maxLag, bestCoarseLag + coarseLagStep);
+        int bestMedLag = bestCoarseLag;
+        float bestMedScore = -1.0e9f;
+        for (int lag = medMin; lag <= medMax; lag += 2)
+        {
+            const float score = evalCorrStrided(lag, 2);
+            if (score > bestMedScore)
+            {
+                bestMedScore = score;
+                bestMedLag = lag;
+            }
+        }
+
+        const int fineMin = std::max(minLag, bestMedLag - 2);
+        const int fineMax = std::min(maxLag, bestMedLag + 2);
+        for (int lag = fineMin; lag <= fineMax; ++lag)
+        {
+            const float score = evalCorrStride1(lag);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestLag = lag;
+            }
         }
     }
 
@@ -530,9 +593,9 @@ double TonesEngine::findBestOverlapOffset(double idealPos, int overlapLen, int s
     double subShift = 0.0;
     if (bestLag > minLag && bestLag < maxLag)
     {
-        const double cMinus = evalCorr(bestLag - 1, 1);
-        const double cZero = bestScore;
-        const double cPlus = evalCorr(bestLag + 1, 1);
+        const double cMinus = static_cast<double>(evalCorrStride1(bestLag - 1));
+        const double cZero = static_cast<double>(bestScore);
+        const double cPlus = static_cast<double>(evalCorrStride1(bestLag + 1));
         const double denom = 2.0 * (cMinus - 2.0 * cZero + cPlus);
         if (denom < -1e-9)
             subShift = std::clamp((cMinus - cPlus) / denom, -0.5, 0.5);
@@ -574,8 +637,15 @@ void TonesEngine::synthesizeOneGrain(bool allowEndPad) noexcept
     }
 
     // 1. Estimate fundamental pitch period around virtualAnalysisPos via YIN
-    double periodSamples = 0.0;
-    const bool voiced = estimatePitchPeriodYin(static_cast<int64_t>(std::llround(virtualAnalysisPos)), periodSamples);
+    //    (in RT mode run YIN every 2nd grain ~30 ms while WSOLA phase alignment runs every grain)
+    double periodSamples = lastDetectedPeriodSamples;
+    bool voiced = lastFrameVoiced;
+    const bool runYinNow = (qualityMode == StretchQualityMode::HighQualityOffline)
+                        || firstGrainPending
+                        || ((yinGrainCounter & 1) == 0);
+    ++yinGrainCounter;
+    if (runYinNow)
+        voiced = estimatePitchPeriodYin(static_cast<int64_t>(std::llround(virtualAnalysisPos)), periodSamples);
     const int nextHalfLen = computeTargetHalfGrainSamples(voiced, periodSamples);
 
     // 2. Determine optimal pitch-synchronous fractional read position
@@ -600,13 +670,17 @@ void TonesEngine::synthesizeOneGrain(bool allowEndPad) noexcept
     grainReadPos = std::clamp(grainReadPos, oldestAllowed, maxReadStart);
 
     // 3. Rising half (prevHalfGrainLen samples): overlap-add with previous grain's falling half -> finalized FIFO
-    //    Asymmetric Hann COLA guarantees exact w_fall(i) + w_rise(i) == 1.0 even when half-grain length changes.
-    const double invPrevHalf = (prevHalfGrainLen > 0) ? (kPi / static_cast<double>(prevHalfGrainLen)) : 0.0;
+    //    Chebyshev recurrence computes exact cos(i * pi / N) without per-sample std::cos() calls.
+    const double prevStep = (prevHalfGrainLen > 0) ? (kPi / static_cast<double>(prevHalfGrainLen)) : 0.0;
+    const double twoCosPrev = 2.0 * std::cos(prevStep);
+    double cosPrev0 = 1.0;
+    double cosPrev1 = std::cos(prevStep);
     for (int i = 0; i < prevHalfGrainLen; ++i)
     {
-        const float wRise = firstGrainPending
-            ? 1.0f
-            : static_cast<float>(0.5 * (1.0 - std::cos(invPrevHalf * static_cast<double>(i))));
+        const float wRise = firstGrainPending ? 1.0f : static_cast<float>(0.5 * (1.0 - cosPrev0));
+        const double nextCos = twoCosPrev * cosPrev1 - cosPrev0;
+        cosPrev0 = cosPrev1;
+        cosPrev1 = nextCos;
 
         const double srcPos = grainReadPos + static_cast<double>(i);
         const float s0 = readRingSampleCubic(0, srcPos);
@@ -621,11 +695,18 @@ void TonesEngine::synthesizeOneGrain(bool allowEndPad) noexcept
     }
 
     // 4. Falling half (nextHalfLen samples): store windowed tail in olaBuffer + unwindowed mono reference template
-    const double invNextHalf = (nextHalfLen > 0) ? (kPi / static_cast<double>(nextHalfLen)) : 0.0;
+    const double nextStep = (nextHalfLen > 0) ? (kPi / static_cast<double>(nextHalfLen)) : 0.0;
+    const double twoCosNext = 2.0 * std::cos(nextStep);
+    double cosNext0 = 1.0;
+    double cosNext1 = std::cos(nextStep);
     const double tailBasePos = grainReadPos + static_cast<double>(prevHalfGrainLen);
     for (int i = 0; i < nextHalfLen; ++i)
     {
-        const float wFall = static_cast<float>(0.5 * (1.0 + std::cos(invNextHalf * static_cast<double>(i))));
+        const float wFall = static_cast<float>(0.5 * (1.0 + cosNext0));
+        const double nextCos = twoCosNext * cosNext1 - cosNext0;
+        cosNext0 = cosNext1;
+        cosNext1 = nextCos;
+
         const double srcPos = tailBasePos + static_cast<double>(i);
         const float s0 = readRingSampleCubic(0, srcPos);
         olaBuffer[0][static_cast<size_t>(i)] = wFall * s0;
